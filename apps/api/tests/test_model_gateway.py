@@ -554,3 +554,181 @@ def test_model_gateway_enforces_run_budget(monkeypatch) -> None:
                 user_prompt="Plan a docs update.",
             )
         )
+
+
+@pytest.mark.parametrize("text", ["", "one two two two ONE", "变量_é_name İ", "abc-123 " * 50])
+@pytest.mark.parametrize("dimensions", [1, 3, 1536])
+def test_sparse_local_vectors_preserve_original_index_compatibility(text, dimensions):
+    from app.services.model_gateway import re_split_words
+    from app.services.security_envelope import stable_json_hash
+
+    dense = [0.0] * dimensions
+    for word in re_split_words(text):
+        dense[int(stable_json_hash(word)[:8], 16) % dimensions] += 1.0
+    norm = sum(v * v for v in dense) ** 0.5 or 1.0
+    assert ModelGateway()._mock_embedding(text, dimensions=dimensions) == [round(v / norm, 6) for v in dense]
+
+
+def test_builtin_planner_uses_its_typed_result_without_a_simulated_call(monkeypatch):
+    configure_mock_model(monkeypatch)
+    run = AgentRun(id=uuid4(), state="TRIAGE_ISSUE", total_tokens=0)
+    db = FakeGatewayDb(run)
+    result = asyncio.run(ModelGateway().complete_json(
+        db, run_id=run.id, agent_name="triage", system_prompt="Triage", user_prompt="issue",
+        response_model=GatewayPayload, fallback=lambda: GatewayPayload(summary="Local rules", items=["one"]),
+    ))
+    assert result.summary == "Local rules"
+    assert not db.added and db.execute_calls == 0 and run.total_tokens == 0
+
+
+def configure_live_model(monkeypatch, *, allow_fallback=False):
+    configure_mock_model(monkeypatch)
+    for key, value in {
+        "environment": "local", "model_provider": "openai", "model_name": "gpt-5.5",
+        "model_base_url": "https://api.openai.com/v1", "model_api_key": "test-only",
+        "model_api_key_provider": "openai", "allow_model_fallback": allow_fallback,
+        "embedding_provider": "openai", "embedding_model": "text-embedding-3-small",
+        "embedding_source_transfer_enabled": True, "model_request_max_retries": 0,
+    }.items():
+        monkeypatch.setattr(settings, key, value)
+    monkeypatch.setattr("app.services.model_gateway.effective_settings", lambda config: config)
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("scenario", ["invalid", "unavailable", "denied", "empty"])
+def test_live_failures_respect_local_fallback_setting_and_do_not_repair_network_failures(monkeypatch, allowed, scenario):
+    from app.services.model_gateway import ModelProviderError
+
+    configure_live_model(monkeypatch, allow_fallback=allowed)
+    calls = []
+
+    async def send(client, **kwargs):
+        calls.append(kwargs)
+        if scenario == "unavailable":
+            raise httpx.TransportError("private response")
+        if scenario == "denied":
+            req = httpx.Request("POST", "https://example.org")
+            raise httpx.HTTPStatusError("private response", request=req, response=httpx.Response(403, request=req))
+        content = "private response" if scenario == "invalid" else ""
+        return FakeProviderResponse({"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setattr("app.services.model_gateway._post_json_with_retries", send)
+    result = ModelGateway().complete_json(
+        object(), run_id=None, agent_name="triage", system_prompt="Triage", user_prompt="issue",
+        response_model=GatewayPayload, fallback=lambda: GatewayPayload(summary="Rules", items=[]),
+    )
+    if allowed:
+        assert asyncio.run(result).summary == "Rules"
+    else:
+        with pytest.raises(ModelProviderError) as info:
+            asyncio.run(result)
+        assert "private response" not in str(info.value)
+        if scenario == "denied":
+            assert "access denied" in str(info.value)
+    assert len(calls) == (2 if scenario == "invalid" else 1)
+
+
+def test_structured_output_cannot_recover_a_nested_example_or_partial_tool_plan():
+    gateway = ModelGateway()
+    valid = '{"summary":"run","items":[]}'
+    for text in ['{"error":' + valid + '}', '[' + valid + ']', valid + valid, '{"a":' + valid]:
+        assert gateway._parse_json_response(text, response_model=GatewayPayload) is None
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_embedding_api_key_does_not_cross_provider_boundaries(monkeypatch, allowed):
+    from app.services.model_gateway import ModelProviderError
+
+    configure_live_model(monkeypatch, allow_fallback=allowed)
+    monkeypatch.setattr(settings, "embedding_provider", "mistral")
+    monkeypatch.setattr(settings, "model_base_url", None)
+
+    async def fail(*args, **kwargs):
+        pytest.fail("unexpected provider request")
+
+    monkeypatch.setattr("app.services.model_gateway._post_json_with_retries", fail)
+    query = ModelGateway().embed(object(), run_id=None, texts=["source"])
+    if allowed:
+        result = asyncio.run(query)
+        assert result.provider == "mock" and result.mode == LLMCallMode.FALLBACK
+    else:
+        with pytest.raises(ModelProviderError, match="same provider"):
+            asyncio.run(query)
+
+
+def test_embedding_policy_is_enforced_inside_gateway_even_for_default_callers(monkeypatch):
+    configure_live_model(monkeypatch)
+    monkeypatch.setattr(settings, "embedding_source_transfer_enabled", False)
+
+    async def fail(*args, **kwargs):
+        pytest.fail("Source transfer is disabled")
+
+    monkeypatch.setattr("app.services.model_gateway._post_json_with_retries", fail)
+    response = asyncio.run(ModelGateway().embed(object(), run_id=None, texts=["source"]))
+    assert response.provider == "mock" and response.mode == LLMCallMode.FALLBACK
+
+
+def test_out_of_order_indexed_embeddings_align_with_their_sources(monkeypatch):
+    configure_live_model(monkeypatch)
+
+    async def fake(client, **kwargs):
+        assert kwargs["json_payload"]["input"] == ["first", "second"]
+        return FakeProviderResponse({"data": [
+            {"index": 1, "embedding": [0, 1]}, {"index": 0, "embedding": [1, 0]},
+        ]})
+
+    monkeypatch.setattr("app.services.model_gateway._post_json_with_retries", fake)
+    result = asyncio.run(ModelGateway().embed(object(), run_id=None, texts=["first", "second"]))
+    assert result.mode == LLMCallMode.LIVE
+    assert [v[:2] for v in result.embeddings] == [[1, 0], [0, 1]]
+
+
+@pytest.mark.parametrize("second", [
+    None, {}, {"embedding": [1, 0]}, {"index": 0, "embedding": [3, 2]},
+    {"index": 1, "embedding": ["1", 0]}, {"index": 1, "embedding": [float("inf"), 1]},
+    {"index": 1, "embedding": [1, float("nan")]}, {"index": -1, "embedding": [1, 2]},
+    {"index": 1, "embedding": [0, 0]}, {"index": 1, "embedding": [1]},
+])
+def test_corrupt_live_batches_never_mix_with_local_embeddings(monkeypatch, second):
+    from app.services.model_gateway import ModelProviderError
+
+    configure_live_model(monkeypatch)
+
+    async def send(client, **kwargs):
+        return FakeProviderResponse({"data": [{"index": 0, "embedding": [3, 4]}] + ([second] if second is not None else [])})
+
+    monkeypatch.setattr("app.services.model_gateway._post_json_with_retries", send)
+    gateway = ModelGateway()
+    texts = ["first", "second"]
+    with pytest.raises(ModelProviderError, match="invalid response"):
+        asyncio.run(gateway.embed(object(), run_id=None, texts=texts))
+    monkeypatch.setattr(settings, "allow_model_fallback", True)
+    result = asyncio.run(gateway.embed(object(), run_id=None, texts=texts))
+    assert result.provider == "mock" and result.mode == LLMCallMode.FALLBACK
+    assert result.embeddings == gateway._mock_batch(texts, settings.embedding_dimensions)
+
+
+def test_native_provider_options_reach_the_completion_adapter():
+    common = {
+        "api_key": "fake", "system_prompt": "Return JSON", "user_prompt": "Check", "temperature": 0.0,
+        "max_tokens": 1024, "json_mode": True, "reasoning_level": "high",
+    }
+    anthropic = _completion_request(
+        provider_id="anthropic", model="claude-opus-4-7", base_url="https://api.anthropic.com", **common,
+    )["json_payload"]
+    assert anthropic["thinking"] == {"type": "adaptive"} and "temperature" not in anthropic
+    assert anthropic["output_config"] == {"effort": "high"}
+    google = _completion_request(
+        provider_id="google", model="gemini-3-flash-preview", base_url="https://generativelanguage.googleapis.com", **common,
+    )["json_payload"]
+    assert google["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
+    assert _extract_provider_completion_content(provider_id="google", payload={
+        "candidates": [{"content": {"parts": [{"text": "draft", "thought": True}, {"text": "final"}]}}],
+    }) == "final"
+    cohere = _completion_request(
+        provider_id="cohere", model="command-a", base_url="https://api.cohere.com/v2", **common,
+    )
+    assert cohere["url"] == "https://api.cohere.com/v2/chat"
+    assert _extract_provider_completion_content(provider_id="cohere", payload={
+        "message": {"content": [{"type": "text", "text": "ok"}]},
+    }) == "ok"

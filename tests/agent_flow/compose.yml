@@ -1,0 +1,21 @@
+# Disposable Compose test only. Both processes load the same in-memory HTTP transport.
+x-model: &model
+  MODEL_PROVIDER: openai
+  MODEL_NAME: gpt-5.5
+  MODEL_API_KEY: scripted-model-fixture
+  MODEL_API_KEY_PROVIDER: openai
+  MODEL_BASE_URL: https://api.openai.com/v1
+  MODEL_REQUEST_MAX_RETRIES: "0"
+  ALLOW_MODEL_FALLBACK: "false"
+  REPOPILOT_SCRIPTED_TRANSPORT: "test-only"
+services:
+  api:
+    environment: *model
+    volumes:
+      - ./tests/agent_flow:/app/agent_flow:ro
+    command: uvicorn agent_flow.server:app --host 0.0.0.0 --port 8000
+  worker:
+    environment: *model
+    volumes:
+      - ./tests/agent_flow:/app/agent_flow:ro
+    command: celery -A agent_flow.server:celery_app worker --loglevel=INFO --concurrency=2

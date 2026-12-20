@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -10,14 +11,19 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends curl git \
     && rm -rf /var/lib/apt/lists/*
 
+COPY apps/api/requirements.txt ./apps/api/requirements.txt
+# Local packages are loaded from PYTHONPATH, also when bind-mounted for development.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    sed '/^-e[[:space:]]/d' apps/api/requirements.txt > /tmp/api-requirements.txt \
+    && pip install -r /tmp/api-requirements.txt && pip check && rm /tmp/api-requirements.txt
 COPY packages/shared_contracts ./packages/shared_contracts
 COPY packages/evals ./packages/evals
 COPY packages/policy_engine ./packages/policy_engine
 COPY packages/llm_client ./packages/llm_client
 COPY packages/github_client ./packages/github_client
-COPY apps/api/requirements.txt ./apps/api/requirements.txt
-RUN pip install --no-cache-dir -r apps/api/requirements.txt
-COPY apps/api ./apps/api
+COPY apps/api/app ./apps/api/app
+COPY apps/api/alembic ./apps/api/alembic
+COPY apps/api/alembic.ini ./apps/api/alembic.ini
 
 WORKDIR /app/apps/api
 

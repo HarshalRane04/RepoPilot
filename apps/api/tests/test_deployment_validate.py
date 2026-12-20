@@ -166,7 +166,7 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 256
     volumes:
-      - agent_workspaces:/tmp/repopilot-agent-workspaces
+      - agent_workspaces:/tmp/repopilot-agent-workspaces:ro
       - sandbox_control:/run/repopilot-sandbox
 volumes:
   postgres_data:
@@ -223,6 +223,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     volumes:
+      - agent_workspaces:/tmp/repopilot-agent-workspaces:ro
       - sandbox_control:/run/repopilot-sandbox
 volumes:
   postgres_data:

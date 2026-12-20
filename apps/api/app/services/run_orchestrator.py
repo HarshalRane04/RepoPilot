@@ -6,6 +6,7 @@ from uuid import UUID
 from repopilot_contracts import ImplementationRunRequest, ValidationStatus
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.config import settings
 from app.db.models import AgentRun, AgentStep, Issue, Plan, RepositoryIndex
@@ -13,9 +14,11 @@ from app.services.artifacts import maybe_externalize_json
 from app.services.audit import record_audit
 from app.services.draft_pr import DraftPullRequestService
 from app.services.implementation_agent import ImplementationAgent
+from app.services.model_gateway import RunStopped
 from app.services.planning import approved_plan_hash_matches
 from app.services.runtime_secrets import effective_settings
 from app.services.security_scanner import SecurityScanner
+from app.services.security_envelope import redact_text
 from app.services.state_machine import TERMINAL_STATES, next_states, transition_run
 
 
@@ -27,6 +30,18 @@ class RunOrchestrator:
     """Execute an approved run until a human or external CI boundary is reached."""
 
     async def execute(self, db: AsyncSession, *, run_id: UUID, actor_id: str | None = None) -> dict[str, object]:
+        try:
+            return await self._execute(db, run_id=run_id, actor_id=actor_id)
+        except (RunStopped, StaleDataError):
+            # The UI may stop an in-flight operation. Only treat an optimistic
+            # concurrency conflict as cancellation if the database confirms it.
+            await db.rollback()
+            run = await db.get(AgentRun, run_id)
+            if run is None or run.state != "CANCELLED":
+                raise
+            return {"run_id": str(run_id), "status": "cancelled", "boundary": run.state}
+
+    async def _execute(self, db: AsyncSession, *, run_id: UUID, actor_id: str | None = None) -> dict[str, object]:
         run = await db.scalar(select(AgentRun).where(AgentRun.id == run_id).with_for_update())
         if run is None:
             raise RunOrchestrationError(f"Agent run not found: {run_id}")
@@ -39,6 +54,8 @@ class RunOrchestrator:
             .order_by(AgentStep.created_at.desc())
             .limit(1)
         )
+        if run.state in TERMINAL_STATES or (active_step and active_step.status in {"succeeded", "blocked", "failed"}):
+            return {"run_id": str(run.id), "status": "already_finished", "boundary": run.state}
         if active_step is not None and active_step.status == "running":
             return {"run_id": str(run.id), "status": "already_running", "boundary": run.state}
         if run.state not in {"WAIT_FOR_APPROVAL", "CREATE_BRANCH"}:
@@ -54,7 +71,7 @@ class RunOrchestrator:
             AgentStep(
                 run_id=run.id,
                 step_name="ORCHESTRATE_RUN",
-                output_json={"phase": "started", "target_boundary": "WAIT_FOR_CI"},
+                output_json={"phase": "started", "target_boundary": "REVIEW"},
                 status="running",
             )
         )
@@ -65,7 +82,7 @@ class RunOrchestrator:
             action="run.orchestration_started",
             entity_type="agent_run",
             entity_id=str(run.id),
-            metadata={"target_boundary": "WAIT_FOR_CI"},
+            metadata={"target_boundary": "REVIEW"},
         )
         await db.commit()
 
@@ -74,12 +91,20 @@ class RunOrchestrator:
             run_id=run.id,
             request=ImplementationRunRequest(workspace_path=source_path),
         )
+        await db.get(AgentRun, run_id, populate_existing=True)
+        if run.state == "CANCELLED":
+            return {"run_id": str(run_id), "status": "cancelled", "boundary": run.state}
         if implementation.status != ValidationStatus.PASSED:
+            failed_check = implementation.validation is not None
             return await self._finish(
                 db,
                 run=run,
                 status=implementation.status.value,
                 boundary=run.state,
+                failure_stage="checks" if failed_check else "edits",
+                reason=implementation.blocked_reason or (
+                    f"Check failed. Inspect {implementation.validation.command} in Checks." if failed_check else None
+                ),
                 detail={"implementation": implementation.model_dump(mode="json")},
             )
 
@@ -90,10 +115,24 @@ class RunOrchestrator:
                 run=run,
                 status=security.status.value,
                 boundary=run.state,
+                failure_stage="checks",
+                reason=security.summary or "The security check did not pass. Inspect the findings.",
                 detail={"security": security.model_dump(mode="json")},
             )
 
-        pull_request = await DraftPullRequestService().open_draft_pr(db, run_id=run.id)
+        await db.get(AgentRun, run_id, populate_existing=True, with_for_update=True)
+        if run.state == "CANCELLED":
+            return {"run_id": str(run_id), "status": "cancelled", "boundary": run.state}
+        if effective_settings(settings).github_writes_enabled:
+            await transition_run(
+                db, run=run, next_state="PUBLISH_REVIEW", actor_type="agent",
+                reason="Review the checked patch and explicitly publish a GitHub draft when ready.",
+            )
+            return await self._finish(
+                db, run=run, status="succeeded", boundary=run.state,
+                detail={"patch_hash": implementation.patch.patch_hash if implementation.patch else None},
+            )
+        pull_request = await DraftPullRequestService().open_draft_pr(db, run_id=run.id, allow_github_write=False)
         return await self._finish(
             db,
             run=run,
@@ -166,7 +205,7 @@ class RunOrchestrator:
             entity_id=str(retry_run.id),
             metadata={"retry_of_run_id": str(run.id), "plan_id": str(run.plan_id)},
         )
-        await db.commit()
+        await db.flush()
         return retry_run
 
     async def reconcile_stale_runs(
@@ -295,6 +334,8 @@ class RunOrchestrator:
         status: str,
         boundary: str,
         detail: dict[str, object],
+        failure_stage: str | None = None,
+        reason: str | None = None,
     ) -> dict[str, object]:
         bounded_detail = maybe_externalize_json(
             db,
@@ -307,8 +348,12 @@ class RunOrchestrator:
             AgentStep(
                 run_id=run.id,
                 step_name="ORCHESTRATE_RUN",
-                output_json={"phase": "completed", "status": status, "boundary": boundary, "detail": bounded_detail},
-                status="succeeded" if status == "succeeded" else "blocked" if status == "blocked" else "failed",
+                output_json={
+                    "phase": "completed", "status": status, "boundary": boundary, "detail": bounded_detail,
+                    **({"failure_stage": failure_stage} if failure_stage else {}),
+                    **({"reason": redact_text(reason)[:500]} if reason else {}),
+                },
+                status=status if status in {"succeeded", "blocked", "cancelled"} else "failed",
             )
         )
         await record_audit(

@@ -6,18 +6,26 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 import httpx
 from repopilot_contracts import PolicyDecisionType, SandboxCommandRequest, SandboxCommandResult, ValidationStatus
 
+from repopilot_policy_engine.command_workspace import command_workspace
+
 from app.core.config import Settings, settings
 from app.services.path_safety import UnsafePathError, exact_existing_directory
 from app.services.policy import PolicyEngine
 from app.services.security_envelope import redact_text
+from app.services.suite_outcome import qualify_test_result
 
 WORKSPACE_ROOT = Path("/tmp/repopilot-agent-workspaces")
+
+
+class CapacityBusy(SandboxCommandResult):
+    """The runner explicitly declined admission before starting any process."""
 
 
 class SandboxRunner:
@@ -33,6 +41,10 @@ class SandboxRunner:
         self.backend = backend or self.config.sandbox_backend
 
     def run_command(self, request: SandboxCommandRequest, *, run_id: UUID) -> SandboxCommandResult:
+        result = self._run_command(request, run_id=run_id)
+        return qualify_test_result(result)
+
+    def _run_command(self, request: SandboxCommandRequest, *, run_id: UUID) -> SandboxCommandResult:
         policy = self.policy_engine.evaluate_command(request.command)
         if policy.decision != PolicyDecisionType.ALLOW:
             return SandboxCommandResult(
@@ -81,7 +93,17 @@ class SandboxRunner:
                     duration_ms=0,
                     blocked_reason="The local sandbox backend is only allowed when REPOPILOT_ENV=local.",
                 )
-            return self._run_local(request=request, working_directory=working_directory)
+            try:
+                with command_workspace(workspace, working_directory) as (cwd, env):
+                    return self._execute(
+                        command=request.command,
+                        args=shlex.split(request.command),
+                        cwd=cwd,
+                        timeout_seconds=request.timeout_seconds,
+                        env={**self._safe_env(), **env},
+                    )
+            except (ValueError, OSError) as exc:
+                return self._blocked(request.command, time.monotonic(), str(exc))
 
         return SandboxCommandResult(
             command=request.command,
@@ -90,8 +112,24 @@ class SandboxRunner:
             blocked_reason=f"Unknown sandbox backend: {self.backend}",
         )
 
-    async def run_command_async(self, request: SandboxCommandRequest, *, run_id: UUID) -> SandboxCommandResult:
-        return await asyncio.to_thread(self.run_command, request, run_id=run_id)
+    async def run_command_async(
+        self, request: SandboxCommandRequest, *, run_id: UUID,
+        on_wait: Callable[[int], Awaitable[bool]] | None = None,
+    ) -> SandboxCommandResult:
+        started = time.monotonic()
+        deadline = started + min(120, request.timeout_seconds)
+        attempt = 0
+        while True:
+            result = await asyncio.to_thread(self.run_command, request, run_id=run_id)
+            if not isinstance(result, CapacityBusy):
+                return result
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self._blocked(request.command, started, "The sandbox is still busy. Retry once a check finishes.")
+            attempt += 1
+            if on_wait and not await on_wait(attempt):
+                return self._blocked(request.command, started, "Run stopped while waiting for a sandbox slot.")
+            await asyncio.sleep(min(0.2 * 2 ** min(attempt - 1, 4), 2, remaining))
 
     def healthcheck(self) -> tuple[bool, str]:
         token = self.config.sandbox_runner_token or ""
@@ -135,6 +173,10 @@ class SandboxRunner:
                     },
                 )
             payload = response.json()
+            # Replaying an ambiguous transport failure could execute a command twice.
+            if response.status_code == 429 and isinstance(payload, dict) and payload.get("status") == "busy":
+                return CapacityBusy(command=request.command, status=ValidationStatus.BLOCKED,
+                                    duration_ms=0, blocked_reason="Waiting for sandbox capacity.")
             if isinstance(payload, dict) and {"command", "status", "duration_ms"} <= payload.keys():
                 return SandboxCommandResult.model_validate(payload)
             detail = payload.get("detail") if isinstance(payload, dict) else None
@@ -164,15 +206,6 @@ class SandboxRunner:
             status=ValidationStatus.BLOCKED,
             duration_ms=max(0, int((time.monotonic() - started) * 1000)),
             blocked_reason=redact_text(reason),
-        )
-
-    def _run_local(self, *, request: SandboxCommandRequest, working_directory: Path) -> SandboxCommandResult:
-        return self._execute(
-            command=request.command,
-            args=shlex.split(request.command),
-            cwd=working_directory,
-            timeout_seconds=request.timeout_seconds,
-            env=self._safe_env(),
         )
 
     def _working_directory(self, workspace: Path, value: str) -> Path:

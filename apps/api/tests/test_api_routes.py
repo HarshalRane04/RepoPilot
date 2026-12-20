@@ -250,7 +250,7 @@ def test_github_oauth_config_save_requires_intent_header(monkeypatch, tmp_path) 
     assert not (tmp_path / "runtime-secrets.json").exists()
 
 
-def test_github_app_config_save_is_encrypted_and_marks_unverified(monkeypatch, tmp_path) -> None:
+def test_github_app_config_save_is_encrypted_and_marks_unverified(monkeypatch, tmp_path, dummy_pem) -> None:
     isolate_runtime_secret_store(monkeypatch, tmp_path)
     enable_dev_header_auth(monkeypatch)
     monkeypatch.setattr(settings, "github_app_id", None)
@@ -265,7 +265,7 @@ def test_github_app_config_save_is_encrypted_and_marks_unverified(monkeypatch, t
             "github_webhook_secret": "runtime-webhook-secret-0123456789",
             "github_app_id": "12345",
             "github_app_slug": "repopilot-demo",
-            "github_private_key": "-----BEGIN PRIVATE KEY-----\\nfake\\n-----END PRIVATE KEY-----",
+            "github_private_key": dummy_pem().replace("\n", "\\n"),
             "github_installation_id": "67890",
         },
         headers=authenticated({"X-RepoPilot-Intent": "save-github-app-secrets"}),
@@ -287,7 +287,7 @@ def test_github_app_config_save_is_encrypted_and_marks_unverified(monkeypatch, t
     assert readiness["github_mode"] == "credentials_unverified"
 
 
-def test_github_app_verify_persists_verified_read_only_state(monkeypatch, tmp_path) -> None:
+def test_github_app_verify_persists_verified_read_only_state(monkeypatch, tmp_path, dummy_pem) -> None:
     isolate_runtime_secret_store(monkeypatch, tmp_path)
     enable_dev_header_auth(monkeypatch)
     client = TestClient(app)
@@ -296,7 +296,7 @@ def test_github_app_verify_persists_verified_read_only_state(monkeypatch, tmp_pa
         json={
             "github_webhook_secret": "runtime-webhook-secret-0123456789",
             "github_app_id": "12345",
-            "github_private_key": "-----BEGIN PRIVATE KEY-----\\nfake\\n-----END PRIVATE KEY-----",
+            "github_private_key": dummy_pem().replace("\n", "\\n"),
             "github_installation_id": "67890",
         },
         headers=authenticated({"X-RepoPilot-Intent": "save-github-app-secrets"}),
@@ -324,7 +324,7 @@ def test_github_app_verify_persists_verified_read_only_state(monkeypatch, tmp_pa
     assert readiness["github_mode"] == "read_only_verified"
 
 
-def test_github_app_config_save_clears_stale_verification_markers(monkeypatch, tmp_path) -> None:
+def test_github_app_config_save_clears_stale_verification_markers(monkeypatch, tmp_path, dummy_pem) -> None:
     isolate_runtime_secret_store(monkeypatch, tmp_path)
     enable_dev_header_auth(monkeypatch)
     runtime_secret_store().save_values(
@@ -341,7 +341,7 @@ def test_github_app_config_save_clears_stale_verification_markers(monkeypatch, t
         json={
             "github_webhook_secret": "runtime-webhook-secret-0123456789",
             "github_app_id": "12345",
-            "github_private_key": "-----BEGIN PRIVATE KEY-----\\nfake\\n-----END PRIVATE KEY-----",
+            "github_private_key": dummy_pem().replace("\n", "\\n"),
             "github_installation_id": "67890",
         },
         headers=authenticated({"X-RepoPilot-Intent": "save-github-app-secrets"}),
@@ -810,3 +810,113 @@ def test_webhook_route_rejects_bad_signature() -> None:
     )
 
     assert response.status_code == 401
+
+
+def test_local_browser_access_is_limited_to_the_workspace(monkeypatch, tmp_path):
+    from app.main import create_app
+
+    isolate_runtime_secret_store(monkeypatch, tmp_path)
+    enable_dev_header_auth(monkeypatch)
+    monkeypatch.setattr(settings, "web_app_url", "http://localhost:3188/")
+    client = TestClient(create_app(), base_url="http://127.0.0.1:8000")
+    for origin in ("http://localhost:3188", "http://127.0.0.1:3188"):
+        response = client.get("/auth/session", headers={"Origin": origin})
+        assert response.status_code == 200 and response.headers["access-control-allow-origin"] == origin
+    for origin in ("http://localhost:3000", "https://outside.example", "null"):
+        response = client.get("/auth/session", headers={"Origin": origin})
+        assert "access-control-allow-origin" not in response.headers
+        assert client.post("/local/sample", headers={"Origin": origin}).status_code == 403
+    assert client.post("/local/sample", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.get("/auth/session", headers={"Host": "outside.example"}).status_code == 400
+    assert client.get("/auth/session", headers={"Host": "api:8000"}).status_code == 200
+
+
+def test_invalid_nested_edit_never_echoes_the_source(monkeypatch, tmp_path):
+    isolate_runtime_secret_store(monkeypatch, tmp_path)
+    enable_dev_header_auth(monkeypatch)
+    client = TestClient(app, base_url="http://localhost:8000")
+    response = client.post(f"/plans/{uuid4()}/edits", json={"proposal": {"files": [{"content": "private fixture text"}]}})
+    assert response.status_code == 422
+    assert "private fixture text" not in response.text
+    assert all("input" not in error and "ctx" not in error for error in response.json()["detail"])
+
+
+def test_source_free_model_probe_requires_intent_and_renews_and_clears_verification(monkeypatch, tmp_path):
+    import httpx
+
+    isolate_runtime_secret_store(monkeypatch, tmp_path)
+    enable_dev_header_auth(monkeypatch)
+    monkeypatch.setattr(settings, "embedding_source_transfer_enabled", False)
+    monkeypatch.setattr(settings, "allow_model_fallback", True)
+    rate_limiter.clear()
+    client = TestClient(app)
+    store = runtime_secret_store()
+    store.save_values({
+        "MODEL_PROVIDER": "openai", "MODEL_NAME": "gpt-5.5", "MODEL_API_KEY": "unit-test-only",
+        "MODEL_BASE_URL": "https://api.openai.com/v1", "MODEL_REASONING_LEVEL": "low",
+    })
+    requests = []
+
+    async def send(client, **kwargs):
+        requests.append(kwargs)
+        if len(requests) > 1:
+            raise httpx.ReadTimeout("private response")
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": '{"ready":true}'}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 11, "total_tokens": 31},
+        })
+
+    monkeypatch.setattr("app.services.model_gateway._post_json_with_retries", send)
+    path = "/settings/models/test"
+    target = {"provider": "openai", "model": "gpt-5.5"}
+    headers = authenticated({"X-RepoPilot-Intent": "test-model-completion"})
+    assert client.post(path, headers=authenticated(), json=target).status_code == 400
+    assert client.post(path, headers=headers, json=dict(target, model="wrong")).status_code == 409
+    assert not requests
+    response = client.post(path, headers=headers, json=target)
+    assert response.status_code == 200
+    assert "unit-test-only" not in response.text
+    assert requests[0]["url"] == "https://api.openai.com/v1/chat/completions"
+    assert requests[0]["max_retries"] == 0
+    payload = requests[0]["json_payload"]
+    assert payload["reasoning_effort"] == "low" and "temperature" not in payload
+    assert payload["max_completion_tokens"] == 1024 and "max_tokens" not in payload
+    assert payload["response_format"]["type"] == "json_object"
+    assert len(payload["messages"]) == 2 and len(json.dumps(payload)) < 500
+    assert store.load_values()["MODEL_COMPLETION_TESTED_AT"] == response.json()["checked_at"]
+    failure = client.post(path, headers=headers, json=target)
+    assert failure.status_code == 502 and "private response" not in failure.text
+    assert not store.load_values()["MODEL_COMPLETION_TESTED_AT"]
+    assert len(requests) == 2
+
+    assert client.post("/settings/models/local", headers=authenticated()).status_code == 400
+    assert client.post("/settings/models/local", headers=authenticated({"X-RepoPilot-Intent": "use-local-planner"})).status_code == 200
+    config = client.get("/settings/models/options", headers=authenticated()).json()["config"]
+    assert config["provider"] == "mock" and not config["api_key_configured"]
+    assert config["configured_api_key_providers"] == ["openai"]
+    assert not config["reasoning_level"] and not config["base_url"] and not config["tested_at"]
+    assert store.load_values()["MODEL_API_KEY_PROVIDER"] == "openai"
+    rate_limiter.clear()
+
+
+def test_a_slow_probe_cannot_verify_a_new_configuration(monkeypatch, tmp_path):
+    import httpx
+
+    isolate_runtime_secret_store(monkeypatch, tmp_path)
+    enable_dev_header_auth(monkeypatch)
+    rate_limiter.clear()
+    store = runtime_secret_store()
+    store.save_values({"MODEL_PROVIDER": "openai", "MODEL_NAME": "gpt-5.5", "MODEL_API_KEY": "unit-test-only"})
+
+    async def send(client, **kwargs):
+        store.save_values({"MODEL_API_KEY": "replacement-test"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ready":true}'}}]})
+
+    monkeypatch.setattr("app.services.model_gateway._post_json_with_retries", send)
+    result = TestClient(app).post(
+        "/settings/models/test", headers=authenticated({"X-RepoPilot-Intent": "test-model-completion"}),
+        json={"provider": "openai", "model": "gpt-5.5"},
+    )
+    assert result.status_code == 409 and "replacement-test" not in result.text
+    assert not store.load_values().get("MODEL_COMPLETION_TESTED_AT")
+    rate_limiter.clear()

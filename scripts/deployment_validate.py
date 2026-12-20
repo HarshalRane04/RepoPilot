@@ -16,8 +16,6 @@ REQUIRED_VOLUMES = {
     "repository_workspaces",
     "agent_artifacts",
     "sandbox_control",
-    "web_node_modules",
-    "web_next",
 }
 REQUIRED_ENV_KEYS = {
     "POSTGRES_PASSWORD",
@@ -194,7 +192,7 @@ class DeploymentValidator:
             "cap_drop:": "Sandbox runner must drop Linux capabilities.",
             "no-new-privileges:true": "Sandbox runner must disable privilege escalation.",
             "pids_limit:": "Sandbox runner must enforce a process limit.",
-            "agent_workspaces:": "Sandbox runner must mount only bounded run workspaces.",
+            "agent_workspaces:/tmp/repopilot-agent-workspaces:ro": "Runner input workspaces must be mounted read-only.",
             "sandbox_control:": "Sandbox runner must expose its Unix socket through the control volume.",
         }
         for phrase, detail in sandbox_requirements.items():
@@ -245,7 +243,10 @@ class DeploymentValidator:
             if phrase in compose:
                 report.findings.append(DeploymentFinding(check="ghcr_compose_release_boundary", status="failed", target=phrase, detail=detail))
         sandbox = self.service_block(compose, "sandbox-runner")
-        for phrase in ["network_mode: none", "read_only: true", "cap_drop:", "no-new-privileges:true", "sandbox_control:"]:
+        for phrase in [
+            "network_mode: none", "read_only: true", "cap_drop:", "no-new-privileges:true",
+            "sandbox_control:", "agent_workspaces:/tmp/repopilot-agent-workspaces:ro",
+        ]:
             if phrase not in sandbox:
                 report.findings.append(
                     DeploymentFinding(

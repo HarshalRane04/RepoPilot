@@ -1,3 +1,4 @@
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -187,9 +188,21 @@ async def list_security_findings(
     limit: int = Query(default=200, ge=1, le=500),
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    offset: Annotated[int, Query(ge=0)] = 0,
+    repository_id: Annotated[list[UUID] | None, Query(max_length=64)] = None,
+    status: Literal["all", "open", "acknowledged", "fixed", "false_positive"] = "all",
 ) -> list[dict[str, object]]:
     require_role(current_user, "viewer")
-    result = await db.execute(select(SecurityFinding).limit(limit))
+    statement = select(SecurityFinding)
+    if status != "all":
+        statement = statement.where(SecurityFinding.status == status)
+    if repository_id:
+        statement = statement.join(AgentRun, SecurityFinding.run_id == AgentRun.id).join(
+            Issue, AgentRun.issue_id == Issue.id
+        ).where(Issue.repository_id.in_(repository_id))
+    result = await db.execute(
+        statement.order_by(SecurityFinding.created_at.desc(), SecurityFinding.id.desc()).offset(offset).limit(limit)
+    )
     findings = result.scalars().all()
     return await _finding_responses(findings, db)
 
@@ -286,7 +299,7 @@ async def _finding_response(finding: SecurityFinding, db: AsyncSession) -> dict[
         else None,
         "pull_request": {
             "id": str(pr.id),
-            "number": pr.pr_number,
+            "number": abs(pr.pr_number),
             "url": pr.url,
             "pr_mode": pr_mode,
             "is_local_record": pr_mode == "local_record",
@@ -371,7 +384,7 @@ def _finding_payload(
         "repository": {"id": str(repository.id), "owner": repository.owner, "name": repository.name} if repository else None,
         "pull_request": {
             "id": str(pr.id),
-            "number": pr.pr_number,
+            "number": abs(pr.pr_number),
             "url": pr.url,
             "pr_mode": pr_mode,
             "is_local_record": pr_mode == "local_record",

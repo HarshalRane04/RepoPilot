@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 import re
@@ -15,7 +16,11 @@ from app.core.config import settings
 from app.db.models import CodeChunk, Repository, RepositoryIndex
 from app.services.audit import record_audit
 from app.services.model_gateway import ModelGateway
+from app.services.repository_summary import LANGUAGES, summarize_files
 from app.services.path_safety import UnsafePathError, existing_directory_under_root
+from app.services.source_types import (
+    CONFIG_EXTENSIONS, DOC_EXTENSIONS, JS_MODULES, PROJECT_FILES, SOURCE_EXTENSIONS, TS_MODULES, supported_text,
+)
 
 VECTOR_DIMENSIONS = 1536
 CHUNKER_VERSION = "semantic-v1"
@@ -73,48 +78,6 @@ GENERATED_FILE_MARKERS = {
     ".pb.",
 }
 
-TEXT_EXTENSIONS = {
-    ".go",
-    ".java",
-    ".js",
-    ".jsx",
-    ".json",
-    ".md",
-    ".mjs",
-    ".py",
-    ".rs",
-    ".toml",
-    ".ts",
-    ".tsx",
-    ".txt",
-    ".yaml",
-    ".yml",
-}
-
-SOURCE_EXTENSIONS = {
-    ".go",
-    ".java",
-    ".js",
-    ".jsx",
-    ".mjs",
-    ".py",
-    ".rs",
-    ".ts",
-    ".tsx",
-}
-
-DOC_EXTENSIONS = {
-    ".md",
-    ".txt",
-}
-
-CONFIG_EXTENSIONS = {
-    ".json",
-    ".toml",
-    ".yaml",
-    ".yml",
-}
-
 
 @dataclass(frozen=True)
 class SourceChunk:
@@ -149,6 +112,7 @@ class RepositoryIndexer:
         *,
         repository_id: UUID,
         request: RepositoryIndexRequest,
+        commit: bool = True,
     ) -> RepositoryIndexResult:
         repository = await db.get(Repository, repository_id)
         if repository is None:
@@ -156,8 +120,10 @@ class RepositoryIndexer:
 
         source_root = self._server_managed_source_path(request.source_path)
 
-        files = list(self._iter_indexable_files(source_root, max_files=request.max_files, max_file_bytes=request.max_file_bytes))
-        content_fingerprint = self._content_fingerprint(source_root, files)
+        files = await asyncio.to_thread(
+            self._iter_indexable_files, source_root, max_files=request.max_files, max_file_bytes=request.max_file_bytes,
+        )
+        content_fingerprint = await asyncio.to_thread(self._content_fingerprint, source_root, files)
         commit_sha = request.commit_sha or content_fingerprint
         latest_index = await db.scalar(
             select(RepositoryIndex)
@@ -207,7 +173,8 @@ class RepositoryIndexer:
                     "content_fingerprint": content_fingerprint,
                 },
             )
-            await db.commit()
+            if commit:
+                await db.commit()
             return RepositoryIndexResult(
                 index_id=str(reused_index.id),
                 repository_id=str(repository.id),
@@ -222,42 +189,44 @@ class RepositoryIndexer:
                 embedding_dimensions=reused_index.embedding_dimensions,
                 chunker_version=CHUNKER_VERSION,
             )
-        chunks: list[SourceChunk] = []
-        skipped_files = 0
-
-        for file_path in files:
-            try:
-                relative_path = file_path.relative_to(source_root).as_posix()
-                text = file_path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                skipped_files += 1
-                continue
-            chunks.extend(self._chunk_file(relative_path=relative_path, text=text))
-
+        chunks, skipped_files = await asyncio.to_thread(self._read_chunks, source_root, files)
+        if not chunks:
+            raise ValueError("No readable source code found. Include non-empty source files and try again.")
         await db.execute(delete(CodeChunk).where(CodeChunk.repository_id == repository.id))
-        embedding_response = await ModelGateway().embed(
-            db,
-            run_id=None,
-            texts=[f"{chunk.file_path}\n{chunk.text}" for chunk in chunks],
-            agent_name="repo_indexer",
-            allow_live=settings.embedding_source_transfer_enabled,
-        )
-        embeddings = [self._normalize_embedding(vector) for vector in embedding_response.embeddings]
-        for chunk, embedding in zip(chunks, embeddings, strict=True):
-            db.add(
-                CodeChunk(
-                    repository_id=repository.id,
-                    file_path=chunk.file_path,
-                    symbol_name=chunk.symbol_name,
-                    chunk_type=chunk.chunk_type,
-                    chunk_text=self._encode_chunk_text(chunk),
-                    embedding=embedding,
-                    embedding_provider=embedding_response.provider,
-                    embedding_model=embedding_response.model,
-                    embedding_dimensions=embedding_response.dimensions,
-                    commit_sha=commit_sha,
-                )
+
+        # Keep each vector conversion and flush short enough for other requests
+        # to make progress. All batches are committed in one transaction.
+        previous = None
+        for start in range(0, len(chunks), 48):
+            batch = chunks[start:start + 48]
+            embedding_response = await ModelGateway().embed(
+                db,
+                run_id=None,
+                texts=[f"{chunk.file_path}\n{chunk.text}" for chunk in batch],
+                agent_name="repo_indexer",
+                allow_live=settings.embedding_source_transfer_enabled,
             )
+            identity = (embedding_response.provider, embedding_response.model, embedding_response.dimensions, embedding_response.mode)
+            if previous is not None and previous != identity:
+                raise ValueError("The embedding provider or mode changed mid-index. Check its settings and retry.")
+            previous = identity
+            embeddings = [self._normalize_embedding(vector) for vector in embedding_response.embeddings]
+            for chunk, embedding in zip(batch, embeddings, strict=True):
+                db.add(
+                    CodeChunk(
+                        repository_id=repository.id,
+                        file_path=chunk.file_path,
+                        symbol_name=chunk.symbol_name,
+                        chunk_type=chunk.chunk_type,
+                        chunk_text=self._encode_chunk_text(chunk),
+                        embedding=embedding,
+                        embedding_provider=embedding_response.provider,
+                        embedding_model=embedding_response.model,
+                        embedding_dimensions=embedding_response.dimensions,
+                        commit_sha=commit_sha,
+                    )
+                )
+            await db.flush()
 
         index_record = RepositoryIndex(
             repository_id=repository.id,
@@ -274,6 +243,7 @@ class RepositoryIndexer:
             status="ready",
             metadata_json={
                 "language_counts": self._language_counts(files),
+                "display": summarize_files((c.file_path for c in chunks), (c.text for c in chunks)),
                 "chunk_types": self._chunk_type_counts(chunks),
                 "max_files": request.max_files,
                 "max_file_bytes": request.max_file_bytes,
@@ -303,7 +273,8 @@ class RepositoryIndexer:
                 "chunker_version": CHUNKER_VERSION,
             },
         )
-        await db.commit()
+        if commit:
+            await db.commit()
 
         return RepositoryIndexResult(
             index_id=str(index_record.id),
@@ -416,6 +387,21 @@ class RepositoryIndexer:
             citations=[f"{chunk.file_path}:{chunk.start_line}-{chunk.end_line}" for chunk in context_chunks],
         )
 
+    def _read_chunks(self, source_root: Path, files: list[Path]) -> tuple[list[SourceChunk], int]:
+        chunks: list[SourceChunk] = []
+        skipped_files = 0
+
+        for file_path in files:
+            try:
+                relative_path = file_path.relative_to(source_root).as_posix()
+                text = file_path.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                skipped_files += 1
+                continue
+            chunks.extend(self._chunk_file(relative_path=relative_path, text=text))
+
+        return chunks, skipped_files
+
     def _iter_indexable_files(self, root: Path, *, max_files: int, max_file_bytes: int) -> list[Path]:
         files: list[Path] = []
         resolved_root = root.resolve()
@@ -441,7 +427,7 @@ class RepositoryIndexer:
                 continue
             if self._is_generated_file(relative_text):
                 continue
-            if path.suffix.lower() not in TEXT_EXTENSIONS:
+            if not supported_text(path):
                 continue
             try:
                 if path.stat().st_size > max_file_bytes:
@@ -586,14 +572,15 @@ class RepositoryIndexer:
         patterns = {
             ".py": r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
             ".js": r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=",
-            ".jsx": r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=",
-            ".mjs": r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=",
             ".ts": r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=",
-            ".tsx": r"^\s*(?:export\s+)?(?:async\s+)?(?:function|class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b|^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=",
             ".go": r"^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\b",
             ".rs": r"^\s*(?:pub\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl)\s+([A-Za-z_][A-Za-z0-9_]*)\b",
             ".java": r"^\s*(?:(?:public|private|protected|static|final|abstract|synchronized)\s+)*(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_]*)\b|^\s*(?:(?:public|private|protected|static|final|abstract|synchronized)\s+)+[A-Za-z0-9_<>, ?\[\]]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
         }
+        if suffix in JS_MODULES:
+            suffix = ".js"
+        elif suffix in TS_MODULES:
+            suffix = ".ts"
         pattern = patterns.get(suffix)
         return re.compile(pattern) if pattern else None
 
@@ -610,7 +597,7 @@ class RepositoryIndexer:
             return "test"
         if suffix in DOC_EXTENSIONS:
             return "doc"
-        if suffix in CONFIG_EXTENSIONS:
+        if suffix in CONFIG_EXTENSIONS or Path(path).name in PROJECT_FILES:
             return "config"
         if suffix in SOURCE_EXTENSIONS:
             return "source"
@@ -623,7 +610,7 @@ class RepositoryIndexer:
             or lowered.startswith("test")
             or ".test." in lowered
             or ".spec." in lowered
-            or lowered.endswith("_test.py")
+            or lowered.endswith(("_test.py", "_test.go"))
         )
 
     def _is_sensitive_file(self, relative_path: str) -> bool:
@@ -744,20 +731,7 @@ class RepositoryIndexer:
         return counts
 
     def _language_for_suffix(self, suffix: str) -> str | None:
-        return {
-            ".go": "Go",
-            ".java": "Java",
-            ".js": "JavaScript",
-            ".jsx": "JavaScript",
-            ".mjs": "JavaScript",
-            ".md": "Markdown",
-            ".py": "Python",
-            ".rs": "Rust",
-            ".ts": "TypeScript",
-            ".tsx": "TypeScript",
-            ".yaml": "YAML",
-            ".yml": "YAML",
-        }.get(suffix)
+        return "Markdown" if suffix == ".md" else LANGUAGES.get(suffix)
 
     def _chunk_type_counts(self, chunks: list[SourceChunk]) -> dict[str, int]:
         counts: dict[str, int] = {}

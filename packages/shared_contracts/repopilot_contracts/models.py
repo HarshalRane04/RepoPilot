@@ -39,9 +39,12 @@ class AgentRunState(StrEnum):
     GENERATE_TESTS = "GENERATE_TESTS"
     RUN_LOCAL_VALIDATION = "RUN_LOCAL_VALIDATION"
     RUN_SECURITY_CHECKS = "RUN_SECURITY_CHECKS"
+    PUBLISH_REVIEW = "PUBLISH_REVIEW"
     OPEN_DRAFT_PR = "OPEN_DRAFT_PR"
     WAIT_FOR_CI = "WAIT_FOR_CI"
     READY_FOR_REVIEW = "READY_FOR_REVIEW"
+    LOCAL_REVIEW = "LOCAL_REVIEW"
+    LOCAL_REVIEWED = "LOCAL_REVIEWED"
     NEEDS_INFO = "NEEDS_INFO"
     REJECTED = "REJECTED"
     FAILED = "FAILED"
@@ -451,6 +454,7 @@ class DraftPullRequestRequest(BaseModel):
     body: str | None = None
     base_branch: str | None = None
     branch_prefix: str = Field(default="repopilot", min_length=1, max_length=64)
+    confirmed_patch_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class DraftPullRequestResult(BaseModel):
@@ -881,7 +885,7 @@ class IssueSummaryResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
-    number: int = Field(ge=0)
+    number: int = Field(description="Positive GitHub issue number or a negative workspace task number.")
     title: str
     status: str
 
@@ -943,6 +947,7 @@ class PullRequestValidationEvidenceSummary(BaseModel):
     failed: int = Field(default=0, ge=0)
     pending: int = Field(default=0, ge=0)
     incomplete: int = Field(default=0, ge=0)
+    reason: str | None = None
 
 
 class PullRequestSecurityScanEvidence(BaseModel):

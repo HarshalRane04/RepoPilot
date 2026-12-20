@@ -252,3 +252,47 @@ def test_api_remote_backend_sends_bounded_run_request(monkeypatch, tmp_path: Pat
         "command": "python -m pytest",
         "timeout_seconds": 30,
     }
+
+
+def test_each_check_uses_a_clean_source_and_independent_writable_cache(monkeypatch, tmp_path: Path) -> None:
+    run_id = uuid4()
+    root = tmp_path / str(run_id)
+    project = root / "app"
+    project.mkdir(parents=True)
+    (root / ".repopilot").mkdir()
+    (project / "test_generated.py").write_text(
+        "from pathlib import Path\n"
+        "def test_generation():\n"
+        "    assert not Path('../.repopilot').exists()\n"
+        "    assert not Path('build-info.json').exists()\n"
+        "    assert not (Path.home() / 'probe.txt').exists()\n"
+        "    Path('build-info.json').write_text('{}')\n"
+        "    (Path.home() / 'probe.txt').write_text('ok')\n"
+    )
+    monkeypatch.setattr(runner_server, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(sandbox_service, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(settings, "environment", "local")
+    monkeypatch.setattr(runner_server, "safe_environment", lambda: {"PATH": str(Path(sys.executable).parent)})
+    request = SandboxCommandRequest(
+        workspace_path=str(root), working_directory="app", command="python -m pytest", timeout_seconds=10
+    )
+    for _ in range(2):
+        status_code, result = runner_server.execute_request({"run_id": str(run_id), **request.model_dump()})
+        assert status_code == 200 and result["status"] == "passed", result
+        assert not (project / "build-info.json").exists()
+    local = sandbox_service.SandboxRunner(backend="local").run_command(request, run_id=run_id)
+    assert local.status.value == "passed", local
+    assert not (project / "build-info.json").exists()
+
+
+def test_runner_refuses_nested_links_when_copying_source(monkeypatch, tmp_path: Path) -> None:
+    run_id = uuid4()
+    root = tmp_path / str(run_id)
+    root.mkdir()
+    (root / "linked.txt").symlink_to(tmp_path / "outside.txt")
+    monkeypatch.setattr(runner_server, "WORKSPACE_ROOT", tmp_path)
+    code, result = runner_server.execute_request({
+        "run_id": str(run_id), "workspace_path": str(root), "command": "python -m pytest --version",
+    })
+    assert code == 409 and result["status"] == "blocked"
+    assert "regular source files" in result["blocked_reason"]

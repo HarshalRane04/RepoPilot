@@ -29,6 +29,10 @@ class GitHubIntegrationError(RuntimeError):
     pass
 
 
+class GitHubResourceMissing(GitHubIntegrationError):
+    pass
+
+
 class GitHubCredentialsMissing(GitHubIntegrationError):
     pass
 
@@ -65,9 +69,17 @@ class GitHubAppTokenProvider:
         }
         return jwt.encode(payload, self._private_key_material(), algorithm="RS256")
 
-    async def create_installation_access_token(self, installation_id: str) -> str:
+    async def create_installation_access_token(
+        self, installation_id: str, *, review_repository: str | None = None,
+    ) -> str:
         app_jwt = self.create_app_jwt()
         url = f"{github_api_base_url(self.config.github_api_base_url)}/app/installations/{path_segment(installation_id)}/access_tokens"
+        options = {}
+        if review_repository:
+            options["json"] = {
+                "repositories": [review_repository],
+                "permissions": {"pull_requests": "read", "checks": "read", "statuses": "read"},
+            }
         async with httpx.AsyncClient(timeout=20) as client:
             response = await client.post(
                 url,
@@ -76,6 +88,7 @@ class GitHubAppTokenProvider:
                     "Authorization": f"Bearer {app_jwt}",
                     "X-GitHub-Api-Version": "2022-11-28",
                 },
+                **options,
             )
         if response.status_code >= 400:
             raise GitHubIntegrationError(f"GitHub installation token request failed: {response.status_code} {response.text[:240]}")
@@ -113,6 +126,7 @@ class GitHubApiClient:
     def __init__(self, token_provider: GitHubAppTokenProvider | None = None, config: Settings | None = None) -> None:
         self.config = config or effective_settings(settings)
         self.token_provider = token_provider or GitHubAppTokenProvider(self.config)
+        self._installation_token: tuple[str, float, str] | None = None
 
     def ensure_write_mode(self) -> None:
         if not self.config.github_writes_enabled:
@@ -137,7 +151,14 @@ class GitHubApiClient:
             self.ensure_write_mode()
         elif not self.token_provider.is_configured():
             raise GitHubCredentialsMissing("GitHub App credentials are required for this GitHub API call.")
-        token = await self.token_provider.create_installation_access_token(installation_id)
+        # Reuse the installation token only on this short-lived client. A multi-file
+        # commit should not mint a separate token for every blob, tree and ref.
+        cached = self._installation_token
+        if cached and cached[0] == installation_id and cached[1] > time.monotonic():
+            token = cached[2]
+        else:
+            token = await self.token_provider.create_installation_access_token(installation_id)
+            self._installation_token = (installation_id, time.monotonic() + 60, token)
         url = self._api_url(path)
         async with httpx.AsyncClient(timeout=30) as client:
             response = await client.request(
@@ -150,11 +171,18 @@ class GitHubApiClient:
                 },
                 json=json_body,
             )
-        if response.status_code >= 400:
-            raise GitHubIntegrationError(f"GitHub API request failed: {response.status_code} {response.text[:300]}")
+        if response.status_code == 404:
+            raise GitHubResourceMissing("GitHub could not find the resource with this installation.")
+        if response.status_code >= 300:
+            raise GitHubIntegrationError(f"GitHub returned HTTP {response.status_code}. Check the repository and permissions.")
         if not response.content:
             return {}
-        return dict(response.json())
+        payload = response.json()
+        if isinstance(payload, list):
+            return {"items": payload}
+        if not isinstance(payload, dict):
+            raise GitHubIntegrationError("GitHub returned an unexpected response format.")
+        return payload
 
     async def get_ref_sha(self, *, installation_id: str, owner: str, repo: str, branch: str) -> str:
         payload = await self.request(
@@ -251,17 +279,19 @@ class GitHubApiClient:
             json_body={"sha": commit_sha, "force": False},
         )
 
-    async def commit_patch(
+    async def publish_patch_branch(
         self,
         *,
         installation_id: str,
         owner: str,
         repo: str,
         branch_name: str,
+        parent_sha: str,
         message: str,
         changed_files: list[dict[str, str | None]],
-    ) -> str:
-        parent_sha = await self.get_ref_sha(installation_id=installation_id, owner=owner, repo=repo, branch=branch_name)
+    ) -> tuple[str, bool]:
+        """Create a new ref at the final commit. On retry, never update an unrelated branch."""
+        target = {"installation_id": installation_id, "owner": owner, "repo": repo}
         commit = await self.get_commit(installation_id=installation_id, owner=owner, repo=repo, commit_sha=parent_sha)
         tree = commit.get("tree") if isinstance(commit.get("tree"), dict) else {}
         base_tree_sha = str(tree.get("sha") or "")
@@ -288,6 +318,20 @@ class GitHubApiClient:
             base_tree_sha=base_tree_sha,
             tree_items=tree_items,
         )
+        try:
+            prior = await self.get_ref_sha(**target, branch=branch_name)
+        except GitHubResourceMissing:
+            prior = None
+        if prior:
+            commit = await self.get_commit(**target, commit_sha=prior)
+            parents = commit.get("parents") or []
+            if (
+                len(parents) != 1 or parents[0].get("sha") != parent_sha
+                or (commit.get("tree") or {}).get("sha") != tree_sha
+                or commit.get("message") != message
+            ):
+                raise GitHubIntegrationError("An existing branch has different contents. Inspect it before continuing.")
+            return prior, True
         commit_sha = await self.create_commit(
             installation_id=installation_id,
             owner=owner,
@@ -296,14 +340,21 @@ class GitHubApiClient:
             tree_sha=tree_sha,
             parent_sha=parent_sha,
         )
-        await self.update_ref(
-            installation_id=installation_id,
-            owner=owner,
-            repo=repo,
-            branch_name=branch_name,
-            commit_sha=commit_sha,
+        await self.create_branch(**target, branch_name=branch_name, base_sha=commit_sha)
+        return commit_sha, False
+
+    async def find_branch_pull(
+        self, *, installation_id: str, owner: str, repo: str, branch_name: str,
+    ) -> dict | None:
+        query = query_string({"state": "all", "head": f"{owner}:{branch_name}", "per_page": 2})
+        payload = await self.request(
+            installation_id=installation_id, method="GET",
+            path=f"/repos/{path_segment(owner)}/{path_segment(repo)}/pulls?{query}",
         )
-        return commit_sha
+        items = payload.get("items")
+        if not isinstance(items, list) or len(items) > 1:
+            raise GitHubIntegrationError("Cannot identify a single existing PR for this branch.")
+        return items[0] if items else None
 
     async def open_pull_request(
         self,

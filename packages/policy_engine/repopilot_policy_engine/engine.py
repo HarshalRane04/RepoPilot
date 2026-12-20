@@ -72,14 +72,17 @@ class PolicyEngine:
     config: PolicyConfig = field(default_factory=PolicyConfig)
 
     def evaluate_plan(self, plan: ImplementationPlan) -> PolicyDecision:
-        if len(plan.files_to_modify) > self.config.max_files_changed_without_approval:
+        if len(plan.commands_to_run) > self.config.max_commands_without_approval:
+            return PolicyDecision(decision=PolicyDecisionType.DENY, reason="Narrow validation to at most six commands.")
+        paths = list(dict.fromkeys(plan.files_to_modify + plan.tests_to_add))
+        if len(paths) > self.config.max_files_changed_without_approval:
             return PolicyDecision(
                 decision=PolicyDecisionType.ESCALATE,
                 reason="Plan modifies more files than the default low-risk threshold.",
                 required_approvals=["maintainer"],
             )
 
-        high_risk_files = [path for path in plan.files_to_modify if self._is_high_risk_file(path)]
+        high_risk_files = [path for path in paths if self._is_high_risk_file(path)]
         if high_risk_files:
             return PolicyDecision(
                 decision=PolicyDecisionType.ESCALATE,
@@ -99,7 +102,10 @@ class PolicyEngine:
         return PolicyDecision(decision=PolicyDecisionType.ALLOW, reason="Plan is within low-risk policy limits.")
 
     def is_command_allowed(self, command: str) -> bool:
-        normalized = " ".join(shlex.split(command))
+        try:
+            normalized = " ".join(shlex.split(command))
+        except ValueError:
+            return False
         lowered = normalized.lower()
         if any(fragment in lowered for fragment in self.config.blocked_command_fragments):
             return False
@@ -112,4 +118,8 @@ class PolicyEngine:
 
     def _is_high_risk_file(self, path: str) -> bool:
         normalized = path.replace("\\", "/")
-        return any(fnmatch.fnmatch(normalized, pattern) for pattern in self.config.high_risk_patterns)
+        return any(
+            fnmatch.fnmatch(normalized, pattern)
+            or (pattern.startswith("**/") and fnmatch.fnmatch(normalized, pattern[3:]))
+            for pattern in self.config.high_risk_patterns
+        )

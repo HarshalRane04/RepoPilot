@@ -94,9 +94,8 @@ class RepositoryWorkspaceManager:
         except (httpx.HTTPError, OSError, zipfile.BadZipFile, GitHubIntegrationError) as exc:
             raise RepositoryAcquisitionError(f"Repository acquisition failed: {exc}") from exc
         finally:
-            archive_path.unlink(missing_ok=True)
-            if stage.exists():
-                shutil.rmtree(stage, ignore_errors=True)
+            await asyncio.to_thread(archive_path.unlink, missing_ok=True)
+            await asyncio.to_thread(shutil.rmtree, stage, ignore_errors=True)
 
         target = self.root / str(repository.id)
         return AcquiredRepository(

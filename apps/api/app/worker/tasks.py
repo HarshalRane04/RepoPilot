@@ -8,9 +8,11 @@ from uuid import UUID
 from sqlalchemy import or_, select
 
 from app.core.config import settings
-from app.db.models import AgentRun, AgentStep, ArtifactRecord, GitHubEvent, utc_now
+from app.db.models import AgentRun, AgentStep, ArtifactRecord, GitHubEvent, SourceCheck, utc_now
 from app.db.session import AsyncSessionLocal, engine
 from app.services.artifacts import ArtifactStore, ArtifactUnavailable
+from app.services.check_comparison import block_comparison, compare_original
+from app.services.plan_contract import MISMATCH, PLAN_FORMAT
 from app.services.github_ingestion import process_github_event
 from app.services.audit import record_audit
 from app.services.run_orchestrator import RunOrchestrator
@@ -35,7 +37,7 @@ def process_github_event_task(self, event_id: str) -> dict[str, str]:
         if exhausted:
             raise
         countdown = min(300, settings.webhook_dispatch_retry_interval_seconds * (2 ** self.request.retries))
-        raise self.retry(exc=exc, countdown=countdown)
+        raise self.retry(exc=exc, countdown=countdown) from exc
 
 
 @celery_app.task(name="repopilot.github.reconcile_dispatch")
@@ -46,10 +48,45 @@ def reconcile_github_event_dispatch_task() -> dict[str, int]:
 @celery_app.task(name="repopilot.run.execute")
 def execute_agent_run_task(run_id: str, actor_id: str | None = None) -> dict[str, object]:
     try:
+        if _format_mismatch(execute_agent_run_task.request.headers):
+            raise RuntimeError(MISMATCH)
         return asyncio.run(_execute_agent_run(run_id, actor_id=actor_id))
     except Exception as exc:
         asyncio.run(_record_agent_run_execution_failure(run_id, exc=exc))
         raise
+
+
+@celery_app.task(name="repopilot.validation.compare")
+def compare_check_task(job_id: str) -> str:
+    return asyncio.run(_compare_check(UUID(job_id), incompatible=_format_mismatch(compare_check_task.request.headers)))
+
+
+@celery_app.task(name="repopilot.validation.source")
+def check_source_task(job_id: str) -> str:
+    return asyncio.run(_compare_check(
+        UUID(job_id), before_edits=True, incompatible=_format_mismatch(check_source_task.request.headers),
+    ))
+
+
+def _format_mismatch(headers: dict | None) -> bool:
+    # Accept jobs published by earlier versions that have no format header.
+    return (headers or {}).get("repopilot_plan_format", PLAN_FORMAT) != PLAN_FORMAT
+
+
+async def _compare_check(job_id: UUID, *, incompatible: bool = False, before_edits: bool = False) -> str:
+    try:
+        async with AsyncSessionLocal() as db:
+            if incompatible:
+                if before_edits:
+                    await block_comparison(db, job_id, MISMATCH, queued_only=True, model=SourceCheck)
+                else:
+                    await block_comparison(db, job_id, MISMATCH, queued_only=True)
+                return "blocked"
+            if before_edits:
+                return await compare_original(db, job_id, before_edits=True)
+            return await compare_original(db, job_id)
+    finally:
+        await engine.dispose()
 
 
 @celery_app.task(name="repopilot.run.reconcile_stale")
@@ -87,7 +124,7 @@ async def _record_agent_run_execution_failure(run_id: str, *, exc: Exception) ->
     try:
         async with AsyncSessionLocal() as db:
             run = await db.get(AgentRun, UUID(run_id))
-            if run is None:
+            if run is None or run.state in {"CANCELLED", "LOCAL_REVIEW", "LOCAL_REVIEWED", "READY_FOR_REVIEW", "WAIT_FOR_CI"}:
                 return
             error = redact_text(f"{type(exc).__name__}: {str(exc)[:500]}")
             db.add(

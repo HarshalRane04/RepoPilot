@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
-import shlex
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 from uuid import UUID
@@ -30,13 +28,16 @@ from app.core.config import settings
 from app.db.models import AgentRun, AgentStep, Issue, Plan
 from app.services.artifacts import ArtifactStore
 from app.services.audit import record_audit
+from app.services.edit_intent import document_section_note, explicit_replacement
 from app.services.model_gateway import ModelGateway
-from app.services.path_safety import UnsafePathError, existing_directory_under_root
+from app.services.path_safety import existing_directory_under_root
 from app.services.planning import approved_plan_hash_matches, implementation_plan_from_db
+from app.services.change_review import load_change
+from app.services.source_identity import verify_plan_source
 from app.services.policy import PolicyEngine
-from app.services.security_envelope import redact_data, stable_json_hash
+from app.services.security_envelope import redact_data, redact_text, stable_json_hash
 from app.services.state_machine import transition_run
-from app.services.validation import ValidationPlanner
+from app.services.validation import ValidationPlanner, command_for_working_directory, normalize_command, project_directory
 
 
 IMPLEMENTER_READ_TOOLS = {
@@ -105,7 +106,7 @@ class ImplementationAgent:
         tool_executor: Any | None = None,
     ) -> None:
         self.workspace_root = workspace_root or Path("/tmp/repopilot-agent-workspaces")
-        self.model_gateway = model_gateway or ModelGateway()
+        self.model_gateway = model_gateway or ModelGateway(report_progress=True)
         self.policy_engine = PolicyEngine()
         self.validation_planner = ValidationPlanner(policy_engine=self.policy_engine)
         if tool_executor is None:
@@ -172,12 +173,32 @@ class ImplementationAgent:
         if not request.workspace_path:
             return await self._blocked(db, run=run, reason="Implementation requires a server-managed repository workspace.")
         try:
+            await verify_plan_source(db, plan, path=request.workspace_path)
+            replay = None
+            if plan.plan_json.get("proposal"):
+                if request.validation_command or request.validation_working_directory:
+                    raise ValueError("Imported changes must use the reviewed validation command and directory.")
+                edits, _ = await load_change(db, plan)
+                replay = ImplementationToolPlan(
+                    summary="Replayed the reviewed changes exactly as submitted.",
+                    tool_calls=[ProposedImplementationToolCall(
+                        tool_name="workspace.write_file", arguments={"path": path, "content": content},
+                    ) for path, content in edits.items()],
+                )
+            if directory := plan.plan_json.get("working_directory"):
+                if request.validation_working_directory and request.validation_working_directory != directory:
+                    raise ValueError("Check directory differs from the approved plan.")
+                if request.validation_command and normalize_command(request.validation_command) not in {
+                    normalize_command(command) for command in implementation_plan.commands_to_run
+                }:
+                    raise ValueError("Check command differs from the approved plan.")
+                request = request.model_copy(update={"validation_working_directory": directory})
             source_workspace = existing_directory_under_root(
                 request.workspace_path,
                 root_value=settings.repository_workspace_root,
                 label="Implementation source workspace",
             )
-        except UnsafePathError as exc:
+        except ValueError as exc:
             return await self._blocked(db, run=run, reason=str(exc))
         issue = await db.get(Issue, plan.issue_id)
 
@@ -207,23 +228,24 @@ class ImplementationAgent:
             run=run,
             next_state=AgentRunState.IMPLEMENT_PATCH,
             actor_type="agent",
-            reason="Requesting bounded implementation tool calls from the model.",
+            reason="Applying the approved edits." if replay else "Preparing edits within the approved scope.",
             metadata={"workspace_path": workspace_path},
         )
 
         last_validation: SandboxCommandResult | None = None
         patch: GeneratedPatch | None = None
         previous_tool_errors: list[dict[str, str]] = []
-        max_attempts = max(1, min(settings.max_agent_retries, 3))
+        previous_writes: set[str] = set()
+        max_attempts = 1 if replay else max(1, min(settings.max_agent_retries, 3))
 
         for attempt in range(1, max_attempts + 1):
-            snippets = await self._read_context_snippets(
+            snippets = [] if replay else await self._read_context_snippets(
                 db,
                 run=run,
                 workspace_path=workspace_path,
                 implementation_plan=implementation_plan,
             )
-            deterministic_tool_plan = self._deterministic_tool_plan(
+            deterministic_tool_plan = replay or self._deterministic_tool_plan(
                 issue=issue,
                 implementation_plan=implementation_plan,
                 snippets=snippets,
@@ -267,7 +289,7 @@ class ImplementationAgent:
                     previous_tool_errors=previous_tool_errors,
                 )
             if not tool_plan.tool_calls:
-                deterministic_tool_plan = self._deterministic_tool_plan(
+                deterministic_tool_plan = replay or self._deterministic_tool_plan(
                     issue=issue,
                     implementation_plan=implementation_plan,
                     snippets=snippets,
@@ -282,6 +304,15 @@ class ImplementationAgent:
                         or deterministic_tool_plan.stop_reason
                         or "Model did not propose implementation tool calls.",
                     )
+            writes = stable_json_hash([call.model_dump(mode="json") for call in tool_plan.tool_calls])
+            if writes in previous_writes:
+                # A failed test is the actionable failure. Repeating an already
+                # applied replacement would bury it under a missing-text error.
+                if last_validation is not None:
+                    break
+                reason = previous_tool_errors[-1]["reason"] if previous_tool_errors else "Repeated write request."
+                return await self._blocked(db, run=run, reason=reason)
+            previous_writes.add(writes)
             write_results = await self._execute_write_tool_calls(
                 db,
                 run=run,
@@ -299,7 +330,10 @@ class ImplementationAgent:
                         "reason": failure_reason,
                     }
                 )
-                if attempt < max_attempts:
+                if attempt < max_attempts and blocked_result.block_type not in {
+                    ToolBlockType.POLICY_DENIED, ToolBlockType.BUDGET_EXCEEDED, ToolBlockType.APPROVAL_REQUIRED,
+                    ToolBlockType.STATE_MISMATCH, ToolBlockType.AUTH_REQUIRED,
+                }:
                     continue
                 return await self._blocked(db, run=run, reason=failure_reason)
 
@@ -311,6 +345,8 @@ class ImplementationAgent:
                 summary=tool_plan.summary,
                 max_changed_files=request.max_changed_files,
             )
+            if replay and patch.patch_hash != plan.plan_json["proposal"]["patch_hash"]:
+                return await self._blocked(db, run=run, reason="The replayed patch differs from the approved proposal.")
             if not patch.changed_files:
                 return await self._blocked(db, run=run, reason="Implementation tool calls produced no workspace diff.")
 
@@ -328,7 +364,7 @@ class ImplementationAgent:
                     run=run,
                     next_state=AgentRunState.GENERATE_TESTS,
                     actor_type="agent",
-                    reason="Captured implementation diff and generated/updated tests through approved tools.",
+                    reason="Captured the change and checked the modified paths against the approved scope.",
                     metadata={"changed_files": [change.path for change in patch.changed_files]},
                 )
                 await transition_run(
@@ -340,6 +376,8 @@ class ImplementationAgent:
                     metadata={"patch_hash": patch.patch_hash},
                 )
 
+            # Make the pending check visible before the potentially long sandbox call.
+            await db.commit()
             last_validation = await self._run_validation(
                 db,
                 run=run,
@@ -375,14 +413,23 @@ class ImplementationAgent:
                     blocked_reason=last_validation.blocked_reason or "Validation was blocked.",
                 )
 
-        if run.state == AgentRunState.RUN_LOCAL_VALIDATION.value:
+            # A deterministic replacement has already been applied. Repeating it
+            # would mask the failed check with a spurious "text not found" error.
+            if replay or deterministic_tool_plan.tool_calls or (run.model_used or "").startswith("mock"):
+                break
+            if attempt < max_attempts:
+                await transition_run(
+                    db, run=run, next_state=AgentRunState.IMPLEMENT_PATCH, actor_type="agent",
+                    reason="Revising the patch after a failed check.", metadata={"attempt": attempt + 1},
+                )
+        if run.state in {AgentRunState.IMPLEMENT_PATCH.value, AgentRunState.RUN_LOCAL_VALIDATION.value}:
             await transition_run(
                 db,
                 run=run,
                 next_state=AgentRunState.FAILED,
                 actor_type="agent",
-                reason="Validation failed after bounded implementation attempts.",
-                metadata={"attempts": max_attempts, "status": last_validation.status.value if last_validation else None},
+                reason=f"Check failed. Inspect {last_validation.command} in Checks.",
+                metadata={"attempts": attempt, "status": last_validation.status.value if last_validation else None},
             )
         await db.commit()
         return ImplementationRunResult(
@@ -390,7 +437,7 @@ class ImplementationAgent:
             status=last_validation.status if last_validation else ValidationStatus.FAILED,
             patch=patch,
             validation=last_validation,
-            blocked_reason=(last_validation.blocked_reason if last_validation else None) or "Validation failed after bounded implementation attempts.",
+            blocked_reason=(last_validation.blocked_reason or f"Check failed. Inspect {last_validation.command} in Checks."),
         )
 
     async def _execute_tool(
@@ -793,9 +840,9 @@ class ImplementationAgent:
             ]
             if part
         )
-        replacement = self._explicit_replacement(instructions=instructions, snippets=snippets)
+        replacement = explicit_replacement(instructions=instructions, snippets=snippets)
         if replacement is None:
-            section_note = self._document_section_note(
+            section_note = document_section_note(
                 instructions=instructions,
                 implementation_plan=implementation_plan,
                 snippets=snippets,
@@ -827,7 +874,7 @@ class ImplementationAgent:
                 stop_reason=f"Explicit replacement targets {path}, which is not approved for modification.",
             )
         return ImplementationToolPlan(
-            summary="Applied deterministic explicit replacement from issue instructions after model JSON fallback.",
+            summary="Applied the requested exact replacement.",
             tool_calls=[
                 ProposedImplementationToolCall(
                     tool_name="workspace.replace_text",
@@ -835,97 +882,6 @@ class ImplementationAgent:
                 )
             ],
         )
-
-    def _document_section_note(
-        self,
-        *,
-        instructions: str,
-        implementation_plan: ImplementationPlan,
-        snippets: list[dict[str, Any]],
-    ) -> tuple[str, str, str] | None:
-        approved_paths = {
-            self._workspace_relative_path(item)
-            for item in implementation_plan.files_to_modify + implementation_plan.tests_to_add
-        }
-        if len(approved_paths) != 1:
-            return None
-        approved_path = next(iter(approved_paths))
-        if not approved_path.lower().endswith((".md", ".mdx")):
-            return None
-
-        normalized = " ".join(instructions.split())
-        match = re.search(
-            r"\bin\s+the\s+(?P<section>[^.,]+?)\s+section,\s*"
-            r"add\s+(?:a\s+)?(?:concise\s+)?note\s+that\s+(?P<note>.+?)"
-            r"(?=\.\s+(?:do\s+not|validate|only|run)\b|$)",
-            normalized,
-            flags=re.IGNORECASE,
-        )
-        if match is None:
-            return None
-        section = match.group("section").strip()
-        note = match.group("note").strip().rstrip(".") + "."
-        if not section or not note:
-            return None
-
-        for snippet in snippets:
-            path = str(snippet.get("path") or "")
-            content = str(snippet.get("content") or "")
-            if path != approved_path or note.casefold() in content.casefold():
-                continue
-            headings = [
-                line
-                for line in content.splitlines()
-                if re.match(r"^#{1,6}\s+", line) and section.casefold() in line.casefold()
-            ]
-            if len(headings) != 1 or content.count(headings[0]) != 1:
-                continue
-            heading = headings[0]
-            return path, heading, f"{heading}\n\n{note}"
-        return None
-
-    def _explicit_replacement(self, *, instructions: str, snippets: list[dict[str, Any]]) -> tuple[str, str, str] | None:
-        normalized = " ".join(instructions.split())
-        replace_match = re.search(
-            r"replace\s+[`'\"](?P<old>.+?)[`'\"]\s+with\s+[`'\"](?P<new>.+?)[`'\"](?:\s+in\s+[`'\"]?(?P<path>[\w./-]+)[`'\"]?)?",
-            normalized,
-            flags=re.IGNORECASE,
-        )
-        if replace_match:
-            explicit_path = replace_match.group("path")
-            old_text = replace_match.group("old")
-            new_text = replace_match.group("new")
-            for snippet in snippets:
-                path = str(snippet.get("path") or "")
-                content = str(snippet.get("content") or "")
-                if explicit_path and PurePosixPath(explicit_path).as_posix() != path:
-                    continue
-                if content.count(old_text) == 1:
-                    return path, old_text, new_text
-
-        return_match = re.search(
-            r"returns?\s+exactly\s+[`'\"]?(?P<value>[A-Za-z0-9][^`'\"\\n.]+?)[`'\"]?(?:\.|$)",
-            normalized,
-            flags=re.IGNORECASE,
-        )
-        if not return_match:
-            return None
-        target_value = return_match.group("value").strip()
-        if not target_value:
-            return None
-        for snippet in snippets:
-            path = str(snippet.get("path") or "")
-            content = str(snippet.get("content") or "")
-            if not path.endswith((".py", ".js", ".jsx", ".ts", ".tsx")):
-                continue
-            line_match = re.search(r"(?m)^(?P<indent>\s*)return\s+([\"']).*?\2\s*$", content)
-            if not line_match:
-                continue
-            quote = '"'
-            old_text = line_match.group(0)
-            new_text = f"{line_match.group('indent')}return {quote}{target_value}{quote}"
-            return path, old_text, new_text
-        return None
 
     async def _execute_write_tool_calls(
         self,
@@ -961,6 +917,8 @@ class ImplementationAgent:
                     arguments=arguments,
                 )
             )
+            if results[-1].status != ToolCallStatus.SUCCEEDED:
+                break
         return results
 
     async def _capture_patch(
@@ -995,6 +953,10 @@ class ImplementationAgent:
             _assert_safe_write_path(Path(workspace_path), change.path)
             await _assert_plan_allows_write_path(db, run_id=run.id, relative_path=change.path)
         diff = str(diff_result.output.get("diff") or "")
+        if diff_result.output.get("truncated") or (changed_files and not diff):
+            raise ValueError("The diff is incomplete. Use smaller changes to UTF-8 source files.")
+        if redact_text(diff) != diff:
+            raise ValueError("The diff contains possible secrets. Remove them and submit a clean change.")
         artifact = ArtifactStore().write_text(
             db,
             run_id=run.id,
@@ -1002,6 +964,8 @@ class ImplementationAgent:
             text=diff,
             content_type="text/x-diff; charset=utf-8",
             metadata={
+                "patch_hash": diff_result.output.get("patch_hash"),
+                "complete": True,
                 "changed_files": [change.path for change in changed_files],
                 "source_workspace_path": str(source_workspace),
                 "working_workspace_path": workspace_path,
@@ -1030,47 +994,59 @@ class ImplementationAgent:
         implementation_plan: ImplementationPlan,
         patch_hash: str,
     ) -> SandboxCommandResult:
-        command = self._validation_command(
-            implementation_plan=implementation_plan,
-            workspace_path=workspace_path,
-            override=request.validation_command,
-        )
+        commands = list(dict.fromkeys(
+            self._normalize_validation_command(command) for command in implementation_plan.commands_to_run
+        ))
+        if request.validation_command:
+            extra = self._normalize_validation_command(request.validation_command)
+            if extra not in commands:
+                commands.append(extra)
+        if not commands:
+            commands = self.validation_planner.commands_for(workspace_path=workspace_path, plan_commands=[])[:1]
+        planned_commands = list(commands)
         try:
             working_directory = self._validation_working_directory(
                 implementation_plan=implementation_plan,
                 workspace_path=workspace_path,
                 override=getattr(request, "validation_working_directory", None),
             )
+            commands = [command_for_working_directory(cmd, working_directory=working_directory) for cmd in commands]
         except (OSError, ValueError) as exc:
             return SandboxCommandResult(
-                command=command,
-                status=ValidationStatus.BLOCKED,
-                duration_ms=0,
-                blocked_reason=str(exc),
+                command=commands[0], status=ValidationStatus.BLOCKED, duration_ms=0, blocked_reason=str(exc),
             )
-        command = self._command_for_working_directory(command, working_directory=working_directory)
-        result = await self._execute_tool(
-            db,
-            run=run,
-            state=AgentRunState(run.state),
-            tool_name="validation.run_tests",
-            arguments={
-                "run_id": str(run.id),
-                "workspace_path": workspace_path,
-                "working_directory": working_directory,
-                "command": command,
-                "patch_hash": patch_hash,
-                "timeout_seconds": request.timeout_seconds,
-            },
-        )
-        if result.status != ToolCallStatus.SUCCEEDED:
-            return SandboxCommandResult(
-                command=command,
-                status=ValidationStatus.BLOCKED,
-                duration_ms=result.duration_ms,
-                blocked_reason=result.blocked_reason or "Validation tool did not complete.",
+        for index, command in enumerate(commands):
+            db.add(AgentStep(
+                run_id=run.id, step_name="VALIDATION_STARTED", status="running",
+                output_json={
+                    "command": command, "approved_command": planned_commands[index], "working_directory": working_directory,
+                    "position": index + 1, "total": len(commands), "patch_hash": patch_hash,
+                },
+            ))
+            await db.commit()
+            result = await self._execute_tool(
+                db,
+                run=run,
+                state=AgentRunState(run.state),
+                tool_name="validation.run_tests",
+                arguments={
+                    "run_id": str(run.id), "workspace_path": workspace_path, "working_directory": working_directory,
+                    "command": command, "patch_hash": patch_hash, "timeout_seconds": request.timeout_seconds,
+                },
             )
-        return SandboxCommandResult.model_validate(result.output)
+            if result.status != ToolCallStatus.SUCCEEDED:
+                return SandboxCommandResult(
+                    command=command, status=ValidationStatus.BLOCKED, duration_ms=result.duration_ms,
+                    blocked_reason=result.blocked_reason or "Validation tool did not complete.",
+                )
+            last = SandboxCommandResult.model_validate(result.output)
+            if last.status != ValidationStatus.PASSED:
+                return last
+        db.add(AgentStep(
+            run_id=run.id, step_name="VALIDATION_COMPLETE", status="succeeded",
+            output_json={"commands": commands, "planned_commands": planned_commands, "patch_hash": patch_hash},
+        ))
+        return last
 
     async def _record_success(
         self,
@@ -1131,27 +1107,7 @@ class ImplementationAgent:
             return None
         return normalized.as_posix()
 
-    def _validation_command(
-        self,
-        *,
-        implementation_plan: ImplementationPlan,
-        workspace_path: str,
-        override: str | None = None,
-    ) -> str:
-        if override:
-            return self._normalize_validation_command(override)
-        return self.validation_planner.commands_for(
-            workspace_path=workspace_path,
-            plan_commands=implementation_plan.commands_to_run,
-        )[0]
-
-    def _normalize_validation_command(self, command: str) -> str:
-        normalized = " ".join(command.split())
-        if normalized == "pytest" or normalized.startswith("pytest "):
-            return f"python -m {normalized}"
-        if normalized == "python3 -m pytest" or normalized.startswith("python3 -m pytest "):
-            return f"python{normalized.removeprefix('python3')}"
-        return normalized
+    _normalize_validation_command = staticmethod(normalize_command)
 
     def _validation_working_directory(
         self,
@@ -1164,37 +1120,11 @@ class ImplementationAgent:
         if override:
             return self._safe_relative_working_directory(workspace, override)
 
-        manifests = {
-            "go.mod",
-            "package.json",
-            "pyproject.toml",
-            "pytest.ini",
-            "requirements.txt",
-            "setup.cfg",
-        }
-        candidates: set[PurePosixPath] = {PurePosixPath(".")}
-        for raw_path in self._unique_paths(
-            implementation_plan.files_to_inspect
-            + implementation_plan.files_to_modify
-            + implementation_plan.tests_to_add
-        ):
-            relative = PurePosixPath(raw_path)
-            if relative.is_absolute() or ".." in relative.parts:
-                continue
-            parent = relative.parent
-            while str(parent) not in {"", "."}:
-                candidates.add(parent)
-                parent = parent.parent
-
-        manifest_candidates = [
-            candidate
-            for candidate in candidates
-            if any((workspace / candidate.as_posix() / manifest).is_file() for manifest in manifests)
-        ]
-        if not manifest_candidates:
-            return "."
-        selected = max(manifest_candidates, key=lambda candidate: len(candidate.parts))
-        return self._safe_relative_working_directory(workspace, selected.as_posix())
+        # For plans created before the working directory was bound to the
+        # approval, use the same deterministic project selection as planning.
+        writes = [*implementation_plan.files_to_modify, *implementation_plan.tests_to_add]
+        selected = project_directory(writes or implementation_plan.files_to_inspect, lambda path: (workspace / path).is_file())
+        return self._safe_relative_working_directory(workspace, selected)
 
     def _safe_relative_working_directory(self, workspace: Path, value: str) -> str:
         relative = PurePosixPath(value.replace("\\", "/"))
@@ -1203,17 +1133,9 @@ class ImplementationAgent:
         candidate = (workspace / relative.as_posix()).resolve(strict=True)
         if candidate != workspace and not candidate.is_relative_to(workspace):
             raise ValueError("Validation working directory escaped the run workspace.")
-        if not candidate.is_dir() or candidate.is_symlink():
+        if not candidate.is_dir() or candidate != workspace / relative:
             raise ValueError("Validation working directory must be an existing non-symlink directory.")
         return candidate.relative_to(workspace).as_posix() or "."
-
-    def _command_for_working_directory(self, command: str, *, working_directory: str) -> str:
-        if working_directory in {"", "."}:
-            return command
-        prefix = f"{working_directory.rstrip('/')}/"
-        arguments = shlex.split(command)
-        rewritten = [argument[len(prefix):] if argument.startswith(prefix) else argument for argument in arguments]
-        return shlex.join(rewritten)
 
     def _diff_hash(self, diff: str) -> str:
         from app.services.security_envelope import stable_json_hash

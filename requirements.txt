@@ -1,1 +1,2 @@
 -r apps/api/requirements.txt
+-r apps/api/tests/requirements.txt

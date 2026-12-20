@@ -2,6 +2,14 @@
 
 RepoPilot AI is security-sensitive because it can eventually create branches, commits, pull requests, comments, and labels.
 
+## Before importing a project
+
+Local development header access trusts other processes and people able to reach the API. Keep the default loopback binding and use a trusted machine. For shared operation, disable development header access, configure real authentication, restrict the reverse proxy, configure allowed hosts and origins and use a separate store per deployment.
+
+A test, fixture, import hook or npm script can execute code. Import only trusted inputs. The offline runner and disposable workspace reduce exposure but are insufficient isolation for arbitrary hostile workloads. A successful check covers the supplied files and the command that ran. The ordinary workspace scan is a set of heuristics. Release scans and repository CI have separate evidence.
+
+Source selections, prompts, tracked report links, stored patches, review notes and artifacts can be sensitive. A Git patch may contain private code or removed secrets. Inspect it before export. Do the same for proposed reports and copied updates. See [data boundaries and connector permissions](INTEGRATIONS.md). Treat local agent configuration and handoff links as private. Never check them into a project.
+
 ## Implemented Security Defaults
 
 - GitHub webhook requests are verified with `X-Hub-Signature-256`.
@@ -10,9 +18,9 @@ RepoPilot AI is security-sensitive because it can eventually create branches, co
 - Issue text is treated as untrusted input during deterministic triage.
 - Prompt-injection style issue text escalates to human review.
 - Plans are generated before implementation and are stored with retrieved code citations.
-- Plan approval is required before a run can start or execute sandbox validation.
+- Editing and validating a proposed patch require plan approval. **Run original check** authorizes a single allowed command on a disposable copy of the indexed local source before edits. It has its own job, scope and log. It can never approve a plan or validate a patch. Comparisons against the original or the original plus changed tests are separate from patch validation.
 - Policy checks deny commands outside the allowlist and escalate high-risk file paths such as workflows, auth, payments, migrations, Docker files, and env files.
-- Escalated plans require an `owner` or `maintainer` approval role.
+- A blocked or escalated plan must be revised before execution. The approval route refuses a plan whose policy decision is not `allow`, including for an owner.
 - The default sandbox backend sends authenticated requests over a private Unix socket to a dedicated non-root runner with no network, a read-only root filesystem, dropped capabilities, CPU/memory/pid limits, bounded output, and a scrubbed environment. The API and worker do not receive the Docker socket.
 - Generated patches are applied only to copied run workspaces after an approved plan and policy review.
 - The implementation agent requests bounded workspace write tools, and `ToolExecutor` enforces isolated workspace, approved-plan hash, approved write paths, high-risk path, and max file-count checks at the mutation point.

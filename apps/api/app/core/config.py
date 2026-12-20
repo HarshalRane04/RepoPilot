@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     celery_broker_url: str = Field(default="redis://localhost:6379/1", alias="CELERY_BROKER_URL")
     celery_result_backend: str = Field(default="redis://localhost:6379/2", alias="CELERY_RESULT_BACKEND")
 
+    linear_api_key: str | None = Field(default=None, alias="REPOPILOT_LINEAR_API_KEY", repr=False, exclude=True)
+    slack_bot_token: str | None = Field(default=None, alias="REPOPILOT_SLACK_BOT_TOKEN", repr=False, exclude=True)
+
     github_webhook_secret: str = Field(default="change-me-local-dev", alias="GITHUB_WEBHOOK_SECRET")
     github_app_id: str | None = Field(default=None, alias="GITHUB_APP_ID")
     github_app_slug: str | None = Field(default=None, alias="GITHUB_APP_SLUG")
@@ -70,6 +73,7 @@ class Settings(BaseSettings):
     model_base_url: str | None = Field(default=None, alias="MODEL_BASE_URL")
     model_reasoning_level: str | None = Field(default=None, alias="MODEL_REASONING_LEVEL")
     model_provider_verified_at: str | None = Field(default=None, alias="MODEL_PROVIDER_VERIFIED_AT")
+    model_completion_tested_at: str | None = Field(default=None, alias="MODEL_COMPLETION_TESTED_AT")
     model_provider_verified_model: str | None = Field(default=None, alias="MODEL_PROVIDER_VERIFIED_MODEL")
     model_request_timeout_seconds: int = Field(default=60, alias="MODEL_REQUEST_TIMEOUT_SECONDS")
     model_request_max_retries: int = Field(default=1, alias="MODEL_REQUEST_MAX_RETRIES")

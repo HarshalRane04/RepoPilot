@@ -47,7 +47,7 @@ class FakeDb:
         self.added: list[object] = []
         self.commits = 0
 
-    async def get(self, model, item_id):
+    async def get(self, model, item_id, **_options):
         if model is AgentRun and self.run is not None and self.run.id == item_id:
             return self.run
         if model is Plan and self.plan is not None and self.plan.id == item_id:
@@ -210,7 +210,7 @@ def test_executor_runs_batched_read_files_with_per_file_errors() -> None:
     assert any(getattr(item, "step_name", "") == "TOOL_CALL:repo.read_files" for item in db.added)
 
 
-def test_repo_read_tools_filter_sensitive_workspace_files() -> None:
+def test_repo_read_tools_filter_sensitive_workspace_files(dummy_pem) -> None:
     run = AgentRun(id=uuid4(), state=AgentRunState.WAIT_FOR_APPROVAL.value)
     workspace = WORKSPACE_ROOT / str(run.id)
     shutil.rmtree(workspace, ignore_errors=True)
@@ -218,7 +218,7 @@ def test_repo_read_tools_filter_sensitive_workspace_files() -> None:
     (workspace / "app.py").write_text("print('ok')\n", encoding="utf-8")
     (workspace / ".env.local").write_text("MODEL_API_KEY=sk-live-secret-value-1234567890\n", encoding="utf-8")
     (workspace / ".npmrc").write_text("//registry.example/:_authToken=npm-secret-token\n", encoding="utf-8")
-    (workspace / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+    (workspace / "id_ed25519").write_text(dummy_pem("OPENSSH PRIVATE KEY") + "\n", encoding="utf-8")
     (workspace / "secrets").mkdir()
     (workspace / "secrets" / "config.json").write_text('{"token":"ghp_live_secret_value"}\n', encoding="utf-8")
     db = FakeDb(run=run)
@@ -285,7 +285,7 @@ def test_repo_read_tools_filter_sensitive_workspace_files() -> None:
     assert "sensitive file" in (read_secret.blocked_reason or "")
 
 
-def test_workspace_create_run_copy_excludes_sensitive_files(monkeypatch, tmp_path: Path) -> None:
+def test_workspace_create_run_copy_excludes_sensitive_files(monkeypatch, tmp_path: Path, dummy_pem) -> None:
     monkeypatch.setattr(settings, "repository_workspace_root", str(tmp_path))
     plan_id = uuid4()
     issue_id = uuid4()
@@ -301,7 +301,7 @@ def test_workspace_create_run_copy_excludes_sensitive_files(monkeypatch, tmp_pat
     (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
     (source / ".env.local").write_text("MODEL_API_KEY=sk-live-secret-value-1234567890\n", encoding="utf-8")
     (source / ".pypirc").write_text("password = pypi-secret\n", encoding="utf-8")
-    (source / "private.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (source / "private.pem").write_text(dummy_pem() + "\n", encoding="utf-8")
     (source / "secrets").mkdir()
     (source / "secrets" / "config.json").write_text('{"token":"ghp_live_secret_value"}\n', encoding="utf-8")
     target = WORKSPACE_ROOT / str(run.id)

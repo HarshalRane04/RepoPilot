@@ -5,23 +5,54 @@ import re
 from uuid import UUID
 
 from repopilot_contracts import AgentRunState, CodeContextPack, ImplementationPlan, PlanApprovalStatus
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.db.models import AgentRun, AgentStep, Issue, Plan
+from app.db.models import AgentRun, AgentStep, Issue, Plan, RepositoryIndex
 from app.services.audit import record_audit
-from app.services.model_gateway import ModelGateway
+from app.services.change_review import prepare_local_edit
+from app.services.model_gateway import ModelGateway, execution_model
+from app.services.plan_contract import APPROVAL_FIELDS
 from app.services.policy import PolicyEngine
+from app.services.source_types import JS_MODULES, TS_MODULES
 from app.services.repo_indexer import RepositoryIndexer
 from app.services.runtime_secrets import effective_settings
 from app.services.security_envelope import redact_data, stable_json_hash
+from app.services.source_identity import current_index, require_indexed_source, source_identity
+from app.services.tasks import task_reference
+from app.services.state_machine import TERMINAL_STATES, transition_run
+from app.services.validation import project_directory
 
 
 class PlanningService:
     async def generate_plan(self, db: AsyncSession, *, issue_id: UUID, context_limit: int = 6) -> tuple[Plan, AgentRun]:
-        issue = await db.get(Issue, issue_id)
+        issue = await db.get(Issue, issue_id, with_for_update=True, populate_existing=True)
         if issue is None:
             raise ValueError(f"Issue not found: {issue_id}")
+        if issue.status in {"needs_info", "needs_human_review", "rejected"}:
+            raise ValueError("Update the task details and run triage before planning.")
+        index = await current_index(db, issue.repository_id)
+        require_indexed_source(index)
+        previous = await db.scalar(
+            select(Plan).where(Plan.issue_id == issue_id).order_by(Plan.version.desc(), Plan.id.desc()).limit(1)
+        )
+        latest_run = await db.scalar(
+            select(AgentRun).where(AgentRun.issue_id == issue_id)
+            .order_by(AgentRun.started_at.desc(), AgentRun.id.desc()).limit(1).with_for_update()
+        )
+        if previous and previous.plan_json.get("proposal") and previous.plan_json["proposal"].get("kind") != "exact":
+            raise ValueError("Import the updated change to review a different patch.")
+        if latest_run and latest_run.state not in TERMINAL_STATES | {"WAIT_FOR_APPROVAL", "TRIAGE_ISSUE"}:
+            raise ValueError("The task already has a run in progress. Open that run before replanning.")
+
+        if latest_run and latest_run.plan_id:
+            dispatch = await db.scalar(
+                select(AgentStep.status).where(AgentStep.run_id == latest_run.id, AgentStep.step_name == "ORCHESTRATE_RUN")
+                .order_by(AgentStep.created_at.desc()).limit(1)
+            )
+            if dispatch in {"queued", "running"}:
+                raise ValueError("This plan is already executing. Wait for it to finish before replanning.")
 
         context = await RepositoryIndexer().retrieve_context(
             db,
@@ -32,12 +63,18 @@ class PlanningService:
         deterministic_plan = self._build_plan(issue=issue, context_citations=context.citations)
         model_settings = effective_settings(settings)
 
-        run = AgentRun(
-            issue_id=issue.id,
-            state=AgentRunState.WAIT_FOR_APPROVAL.value,
-            model_used=model_settings.model_name,
-        )
-        db.add(run)
+        # Carry the triage trace, token counts and budget forward into the first plan.
+        if latest_run and not latest_run.plan_id and latest_run.state in {"WAIT_FOR_APPROVAL", "TRIAGE_ISSUE"}:
+            run = latest_run
+            run.state = AgentRunState.WAIT_FOR_APPROVAL.value
+            run.model_used = model_settings.model_name
+        else:
+            run = AgentRun(
+                issue_id=issue.id,
+                state=AgentRunState.WAIT_FOR_APPROVAL.value,
+                model_used=model_settings.model_name,
+            )
+            db.add(run)
         await db.flush()
         prompt_builder = PlanningPromptBuilder()
         implementation_plan = await ModelGateway().complete_json(
@@ -51,24 +88,30 @@ class PlanningService:
             context_citations=context.citations,
         )
         implementation_plan = self._enforce_issue_intent(issue=issue, plan=implementation_plan, deterministic_plan=deterministic_plan)
+        if execution_model(model_settings) != execution_model(effective_settings(settings)):
+            raise ValueError("Model settings changed during planning. Generate the plan again.")
+        implementation_plan, execution = self.prepare_execution(issue=issue, index=index, plan=implementation_plan)
         policy_decision = PolicyEngine().evaluate_plan(implementation_plan)
 
+        if previous and previous.approval_status in {"draft", "waiting", "approved"}:
+            previous.approval_status = PlanApprovalStatus.REVISED.value
+        if latest_run and latest_run is not run and latest_run.state == "WAIT_FOR_APPROVAL":
+            await transition_run(db, run=latest_run, next_state="CANCELLED", reason="Superseded by a new plan.")
         plan = Plan(
             issue_id=issue.id,
-            plan_json={
-                **implementation_plan.model_dump(mode="json"),
-                "context": context.model_dump(mode="json"),
-                "policy_decision": policy_decision.model_dump(mode="json"),
-            },
+            plan_json={},
             approval_status=PlanApprovalStatus.WAITING.value,
-            version=1,
+            version=(previous.version + 1) if previous else 1,
         )
         db.add(plan)
         await db.flush()
         implementation_payload = implementation_plan.model_dump(mode="json")
         implementation_payload["plan_id"] = str(plan.id)
+        implementation_payload["issue_id"] = str(issue.id)
         plan.plan_json = {
             **implementation_payload,
+            **execution,
+            "source": source_identity(index),
             "context": context.model_dump(mode="json"),
             "policy_decision": policy_decision.model_dump(mode="json"),
         }
@@ -109,6 +152,33 @@ class PlanningService:
         await db.commit()
         return plan, run
 
+    def prepare_execution(
+        self, *, issue: Issue, index: RepositoryIndex, plan: ImplementationPlan, instructions: str = "",
+    ) -> tuple[ImplementationPlan, dict]:
+        model = effective_settings(settings)
+        execution = {}
+        if model.model_provider == "mock" or not model.model_api_key:
+            plan, execution = prepare_local_edit(issue=issue, index=index, plan=plan, instructions=instructions)
+        elif not execution.get("proposal"):
+            execution["execution_model"] = execution_model(model)
+        if not plan.commands_to_run:
+            execution.setdefault("execution_blocker", "Select a check that covers this change before approval.")
+        if not execution.get("execution_blocker") or getattr(index, "metadata_json", {}).get("snapshot_sha256"):
+            source = require_indexed_source(index)
+            try:
+                execution["working_directory"] = project_directory(
+                    [*plan.files_to_modify, *plan.tests_to_add], lambda path: (source / path).is_file(),
+                )
+            except ValueError as exc:
+                execution["execution_blocker"] = str(exc)
+        if execution.get("execution_blocker") and getattr(index, "metadata_json", {}).get("snapshot_sha256"):
+            plan = plan.model_copy(update={
+                "summary": "The files below are candidates from the indexed snapshot. Confirm the failing behavior before choosing an edit.",
+                "intended_changes": [],
+                "rollback_plan": "Each check uses a disposable copy. The imported files stay unchanged.",
+            })
+        return plan, execution
+
     def _build_plan(self, *, issue: Issue, context_citations: list[str]) -> ImplementationPlan:
         inspected = [citation.split(":", 1)[0] for citation in context_citations]
         explicit_targets = self._explicit_change_targets(self._issue_text(issue))
@@ -127,7 +197,7 @@ class PlanningService:
             return ImplementationPlan(
                 plan_id="pending-db-id",
                 issue_id=str(issue.id),
-                summary=f"Implement the exact operator-approved scope for issue #{issue.number}: {issue.title}",
+                summary=f"Implement the exact operator-approved scope for {task_reference(issue.number)}: {issue.title}",
                 files_to_inspect=exact_targets,
                 files_to_modify=exact_targets,
                 tests_to_add=[],
@@ -155,7 +225,7 @@ class PlanningService:
             return ImplementationPlan(
                 plan_id="pending-db-id",
                 issue_id=str(issue.id),
-                summary=f"Plan documentation-only work for issue #{issue.number}: {issue.title}",
+                summary=f"Plan documentation-only work for {task_reference(issue.number)}: {issue.title}",
                 files_to_inspect=docs_to_inspect,
                 files_to_modify=docs_to_modify,
                 tests_to_add=[],
@@ -186,7 +256,7 @@ class PlanningService:
         if not tests_to_add:
             tests_to_add = ["tests/"]
 
-        commands = explicit_commands or self._commands_for_files(files_to_inspect)
+        commands = explicit_commands or self._commands_for_files(files_to_modify + tests_to_add)
         risk_notes = []
         if issue.risk_score >= 70:
             risk_notes.append("Issue triage indicates elevated risk; require careful human review before implementation.")
@@ -196,7 +266,7 @@ class PlanningService:
         return ImplementationPlan(
             plan_id="pending-db-id",
             issue_id=str(issue.id),
-            summary=f"Implement a focused change for issue #{issue.number}: {issue.title}",
+            summary=f"Implement a focused change for {task_reference(issue.number)}: {issue.title}",
             files_to_inspect=files_to_inspect,
             files_to_modify=files_to_modify,
             tests_to_add=tests_to_add,
@@ -247,7 +317,7 @@ class PlanningService:
             return deterministic_plan
         return plan.model_copy(
             update={
-                "summary": f"Plan documentation-only work for issue #{issue.number}: {issue.title}",
+                "summary": f"Plan documentation-only work for {task_reference(issue.number)}: {issue.title}",
                 "files_to_inspect": docs_to_inspect or docs_to_modify,
                 "files_to_modify": docs_to_modify,
                 "tests_to_add": [],
@@ -274,10 +344,11 @@ class PlanningService:
         parent_plan: ImplementationPlan,
         instructions: str,
     ) -> ImplementationPlan:
-        combined_text = "\n".join(part for part in (self._issue_text(issue), instructions) if part)
-        explicit_targets = self._explicit_change_targets(combined_text)
-        exact_targets = self._exact_scope_targets(combined_text, explicit_targets)
-        commands = self._explicit_validation_commands(combined_text)
+        # Interpret a revision as a change to the approved scope. Recombining the
+        # two prompts would keep obsolete targets and failed commands forever.
+        explicit_targets = self._explicit_change_targets(instructions)
+        exact_targets = self._exact_scope_targets(instructions, explicit_targets)
+        commands = self._explicit_validation_commands(instructions) or parent_plan.commands_to_run
         if exact_targets:
             citations = [
                 citation for citation in parent_plan.context_citations if citation.split(":", 1)[0] in exact_targets
@@ -289,7 +360,7 @@ class PlanningService:
                 )
             return parent_plan.model_copy(
                 update={
-                    "summary": f"Revise issue #{issue.number} to the exact operator-approved scope: {issue.title}",
+                    "summary": f"Revise {task_reference(issue.number)} to the exact operator-approved scope: {issue.title}",
                     "files_to_inspect": exact_targets,
                     "files_to_modify": exact_targets,
                     "tests_to_add": [],
@@ -373,19 +444,22 @@ class PlanningService:
         )
         policy = PolicyEngine()
         for match in pattern.finditer(text):
-            command = match.group("command").strip().strip("`").rstrip(".").strip()
+            raw = match.group("command").strip()
+            # A final dot is an argument in commands like "ruff check .".
+            command = raw.strip("`")
+            if raw.endswith(".") and not raw.endswith(" ."):
+                command = raw[:-1].strip().strip("`")
             if command and policy.is_command_allowed(command) and command not in commands:
                 commands.append(command)
-        return commands[:6]
+        return commands
 
     def _commands_for_files(self, paths: list[str]) -> list[str]:
-        if any(path.endswith(".py") for path in paths):
-            return ["pytest"]
-        if any(path.endswith((".ts", ".tsx", ".js", ".jsx")) for path in paths):
-            return ["npm test"]
-        if any(path.endswith(".go") for path in paths):
-            return ["go test ./..."]
-        return ["pytest"]
+        commands = []
+        if any(path.lower().endswith(".py") for path in paths):
+            commands.append("pytest")
+        if any(path.lower().endswith(JS_MODULES + TS_MODULES) for path in paths):
+            commands.append("npm test")
+        return commands
 
 
 class PlanningPromptBuilder:
@@ -450,21 +524,34 @@ class PlanningPromptBuilder:
 def implementation_plan_from_db(plan: Plan) -> ImplementationPlan:
     payload = dict(plan.plan_json)
     payload["plan_id"] = str(plan.id)
-    payload.pop("context", None)
-    payload.pop("policy_decision", None)
-    payload.pop("approval_policy_decision", None)
-    payload.pop("approved_plan_hash", None)
-    payload.pop("rejection_reason", None)
-    payload.pop("revision_parent_plan_id", None)
-    payload.pop("revision_instructions", None)
-    payload.pop("revision_run_id", None)
+    for key in (
+        "context", "policy_decision", "approval_policy_decision", "approved_plan_hash", "rejection_reason",
+        "revision_parent_plan_id", "revision_parent_run_id", "revision_instructions", "revision_run_id", "ci_failure_evidence",
+        *APPROVAL_FIELDS,
+    ):
+        payload.pop(key, None)
     return ImplementationPlan.model_validate(payload)
 
 
+def plan_approval_digest(plan: Plan) -> str:
+    payload = implementation_plan_from_db(plan).model_dump(mode="json", exclude={"plan_hash"})
+    # Optional fields keep the digest stable for plans approved before pinning.
+    for field in APPROVAL_FIELDS:
+        if field in plan.plan_json:
+            payload[field] = plan.plan_json[field]
+    return stable_json_hash(payload)
+
+
+def verify_plan_model(plan: Plan) -> None:
+    expected = plan.plan_json.get("execution_model")
+    if expected and expected != execution_model(effective_settings(settings)):
+        raise ValueError("The provider or model changed after planning. Revise the plan or restore its model.")
+
+
 def approved_plan_hash_matches(plan: Plan) -> bool:
+    if plan.plan_json.get("execution_blocker"):
+        return False
     approved_hash = plan.plan_json.get("approved_plan_hash")
     if not isinstance(approved_hash, str) or not approved_hash:
         return False
-    implementation_plan = implementation_plan_from_db(plan)
-    current_hash = stable_json_hash(implementation_plan.model_dump(mode="json", exclude={"plan_hash"}))
-    return current_hash == approved_hash
+    return plan_approval_digest(plan) == approved_hash

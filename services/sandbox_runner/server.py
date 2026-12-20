@@ -20,6 +20,7 @@ from uuid import UUID
 
 from repopilot_contracts import PolicyDecisionType
 from repopilot_policy_engine import PolicyEngine
+from repopilot_policy_engine.command_workspace import command_workspace
 
 
 MAX_REQUEST_BYTES = 64 * 1024
@@ -140,13 +141,20 @@ def execute_request(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return 403, blocked_result(command, started, str(exc))
     if not args:
         return 400, blocked_result(command, started, "Command did not contain an executable.")
-    return 200, run_process(
-        command=command,
-        args=args,
-        working_directory=working_directory,
-        timeout_seconds=timeout_seconds,
-        started=started,
-    )
+    try:
+        with command_workspace(workspace, working_directory) as (cwd, env):
+            return 200, run_process(
+                command=command,
+                args=args,
+                working_directory=cwd,
+                timeout_seconds=timeout_seconds,
+                started=started,
+                scratch_env=env,
+            )
+    except ValueError as exc:
+        return 409, blocked_result(command, started, str(exc))
+    except OSError:
+        return 503, blocked_result(command, started, "Could not prepare a clean sandbox. Check runner disk space.")
 
 
 def exact_run_workspace(*, run_id: UUID, workspace_value: str) -> Path:
@@ -205,13 +213,14 @@ def run_process(
     working_directory: Path,
     timeout_seconds: int,
     started: float,
+    scratch_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
         try:
             process = subprocess.Popen(  # noqa: S603 - args are policy-allowlisted and shell is never used.
                 args,
                 cwd=working_directory,
-                env=safe_environment(),
+                env={**safe_environment(), **(scratch_env or {})},
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,

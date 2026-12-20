@@ -12,6 +12,7 @@ __pycache__
 *.pyc
 *.egg-info
 apps/web/node_modules
+integrations/mcp/node_modules
 apps/web/.next
 node_modules
 Docs
@@ -20,3 +21,8 @@ Images
 page-*.png
 celerybeat-schedule
 apps/api/celerybeat-schedule
+
+output
+tests/agent_flow
+tmp
+.venv

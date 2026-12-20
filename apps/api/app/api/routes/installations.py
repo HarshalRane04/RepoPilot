@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import Installation, Repository
 from app.db.session import get_db
+from app.services.source_identity import source_mode
 from app.services.auth import CurrentUser, get_current_user
 from app.services.authorization import require_role
 
@@ -34,11 +35,7 @@ async def list_installations(
                 "account_name": installation.account_name,
                 "repository_count": len(repository_keys_by_installation.get(installation_id, set())),
                 "created_at": installation.created_at,
-                "source_mode": (
-                    "oauth_discovery"
-                    if installation.github_installation_id.startswith("oauth:")
-                    else "github_app"
-                ),
+                "source_mode": source_mode(installation.github_installation_id),
                 "_repository_keys": repository_keys_by_installation.get(installation_id, set()),
             }
         )
@@ -51,6 +48,8 @@ def _canonicalize_installation_responses(
     groups: dict[str, list[dict[str, object]]] = {}
     for response in responses:
         canonical_id = str(response["account_name"]).strip().casefold()
+        if response.get("source_mode") == "local":
+            canonical_id = "local:snapshots"
         groups.setdefault(canonical_id, []).append(response)
 
     canonical: list[dict[str, object]] = []

@@ -4,6 +4,7 @@ import asyncio
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from time import monotonic
 from typing import Any
 from urllib.parse import urlparse
@@ -24,8 +25,8 @@ from app.services.url_safety import provider_base_url as safe_provider_base_url
 OPENROUTER_PROVIDER_ID = "openrouter"
 DYNAMIC_MODEL_CACHE_TTL_SECONDS = 300
 
-_dynamic_cache_lock = asyncio.Lock()
-_dynamic_model_cache: dict[tuple[str, bool, str], dict[str, object]] = {}
+_provider_locks = {provider.id: asyncio.Lock() for provider in MODEL_PROVIDERS}
+_dynamic_model_cache: dict[tuple[str, str, str], dict[str, object]] = {}
 
 
 async def provider_catalog_runtime(
@@ -122,13 +123,16 @@ async def get_dynamic_models_for_provider(
         )
     except ValueError as exc:
         return [], None, f"{exc.__class__.__name__}: {exc}"
-    cache_key = (provider.id, bool(api_key), resolved_base_url)
+    # Model visibility can change with the account. Never use another key's
+    # discovery results, or retain the API key itself as cache metadata.
+    scope = sha256(api_key.encode()).hexdigest() if api_key else ""
+    cache_key = (provider.id, scope, resolved_base_url)
     now = monotonic()
     cached = _dynamic_model_cache.get(cache_key)
     if cached and now < float(cached["expires_at"]):
         return list(cached["models"]), cached.get("fetched_at"), cached.get("error")
 
-    async with _dynamic_cache_lock:
+    async with _provider_locks[provider.id]:
         now = monotonic()
         cached = _dynamic_model_cache.get(cache_key)
         if cached and now < float(cached["expires_at"]):
@@ -136,12 +140,13 @@ async def get_dynamic_models_for_provider(
 
         fetched_at = datetime.now(UTC).isoformat()
         try:
-            models = await fetch_provider_models(
-                provider_id=provider.id,
-                timeout_seconds=timeout_seconds,
-                api_key=api_key,
-                base_url=resolved_base_url,
-            )
+            async with asyncio.timeout(min(max(timeout_seconds, 5), 20)):
+                models = await fetch_provider_models(
+                    provider_id=provider.id,
+                    timeout_seconds=timeout_seconds,
+                    api_key=api_key,
+                    base_url=resolved_base_url,
+                )
             cache_entry = {
                 "models": tuple(models),
                 "fetched_at": fetched_at,
@@ -150,12 +155,16 @@ async def get_dynamic_models_for_provider(
             }
         except Exception as exc:
             cache_entry = {
-                "models": tuple(),
+                "models": (),
                 "fetched_at": fetched_at,
-                "error": f"{exc.__class__.__name__}: {exc}",
+                "error": f"{exc.__class__.__name__} during model discovery.",
                 "expires_at": monotonic() + min(DYNAMIC_MODEL_CACHE_TTL_SECONDS, 60),
             }
 
+        # Keep only the latest anonymous and authenticated view per provider.
+        for key in list(_dynamic_model_cache):
+            if key[0] == provider.id and bool(key[1]) == bool(scope):
+                del _dynamic_model_cache[key]
         _dynamic_model_cache[cache_key] = cache_entry
         return list(cache_entry["models"]), cache_entry.get("fetched_at"), cache_entry.get("error")
 
@@ -180,8 +189,8 @@ async def fetch_provider_models(
         default_base_url=provider.default_base_url,
         provider_id=provider.id,
     )
-    headers, params = _provider_request_auth(provider_id=normalized_provider_id, api_key=api_key)
-    endpoints = _provider_model_endpoints(provider_id=normalized_provider_id, base_url=resolved_base_url)
+    headers, params = provider_request_auth(provider_id=normalized_provider_id, api_key=api_key)
+    endpoints = provider_model_endpoints(provider_id=normalized_provider_id, base_url=resolved_base_url)
     timeout = min(max(timeout_seconds, 5), 20)
 
     last_error: Exception | None = None
@@ -192,7 +201,8 @@ async def fetch_provider_models(
                 response.raise_for_status()
                 payload = response.json()
                 records = _extract_model_records(payload) or []
-                return [_normalize_generic_model(item) for item in records if isinstance(item, dict)]
+                models = [_normalize_generic_model(item, provider_id=provider.id) for item in records if isinstance(item, dict)]
+                return [model for model in models if model["id"]]
             except Exception as exc:
                 last_error = exc
                 continue
@@ -284,7 +294,7 @@ def _with_pricing_metadata(model: dict[str, object]) -> dict[str, object]:
     return normalized
 
 
-def _provider_request_auth(*, provider_id: str, api_key: str | None) -> tuple[dict[str, str], dict[str, str] | None]:
+def provider_request_auth(*, provider_id: str, api_key: str | None) -> tuple[dict[str, str], dict[str, str] | None]:
     if provider_id == "google":
         headers = {"Accept": "application/json"}
         if api_key:
@@ -301,10 +311,12 @@ def _provider_request_auth(*, provider_id: str, api_key: str | None) -> tuple[di
     return headers, None
 
 
-def _provider_model_endpoints(*, provider_id: str, base_url: str) -> list[str]:
+def provider_model_endpoints(*, provider_id: str, base_url: str) -> list[str]:
     clean = base_url.rstrip("/")
     if provider_id == "google":
-        return [f"{clean}/v1beta/models"]
+        return [f"{clean}/models" if clean.endswith(("/v1beta", "/v1")) else f"{clean}/v1beta/models"]
+    if provider_id == "anthropic":
+        return [f"{clean}/models" if clean.endswith("/v1") else f"{clean}/v1/models"]
 
     parsed = urlparse(clean)
     root = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else clean
@@ -328,18 +340,22 @@ def _extract_model_records(payload: Any) -> list[Any] | None:
     return None
 
 
-def _normalize_generic_model(item: dict[str, Any]) -> dict[str, object]:
-    model_id = str(item.get("id", "")).strip()
-    model_name = str(item.get("name", model_id or "unknown")).strip() or model_id
-    context_window = item.get("context_window")
-    if context_window is None:
-        context_window = item.get("context_length")
+def _normalize_generic_model(item: dict[str, Any], *, provider_id: str = "") -> dict[str, object]:
+    model_id = str(item.get("id") or item.get("name") or "").strip()
+    if provider_id == "google":
+        model_id = model_id.removeprefix("models/")
+        methods = item.get("supportedGenerationMethods")
+        if isinstance(methods, list) and "generateContent" not in methods:
+            model_id = ""
+    known = model_by_id(provider_id, model_id)
+    name = item.get("displayName") or item.get("display_name") or (known.name if known else item.get("name"))
+    context_window = item.get("context_window") or item.get("context_length") or item.get("inputTokenLimit")
     return {
         "id": model_id,
-        "name": model_name,
-        "context_window": _context_window_label(context_window),
-        "capabilities": _model_capabilities(item),
-        "reasoning_levels": (),
+        "name": str(name or model_id),
+        "context_window": _context_window_label(context_window or (known.context_window if known else None)),
+        "capabilities": _model_capabilities(item) or (known.capabilities if known else ()),
+        "reasoning_levels": known.reasoning_levels if known else (),
     }
 
 

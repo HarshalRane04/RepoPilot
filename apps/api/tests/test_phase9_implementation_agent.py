@@ -61,7 +61,7 @@ class FakeDb:
         self.added: list[object] = []
         self.commits = 0
 
-    async def get(self, model, item_id):
+    async def get(self, model, item_id, **_options):
         if model is AgentRun and self.run.id == item_id:
             return self.run
         if model is Plan and self.plan.id == item_id:

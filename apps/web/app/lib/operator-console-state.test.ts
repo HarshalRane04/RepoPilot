@@ -2,46 +2,24 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { INITIAL_DASHBOARD_REQUEST_PATHS } from "../../lib/api.ts";
-import type { ActivityItem, IssueResponse, PullRequestSummary, RunSummary } from "../../lib/api.ts";
+import { workspacePath } from "../../lib/http.ts";
+import type { PullRequestSummary, RunSummary } from "../../lib/api.ts";
 import {
-  activityNavigationTarget,
-  activeRefreshKeys,
   boundedSearchQuery,
   ciAnalysisConclusion,
   completedRunStatistics,
   consoleHash,
-  dashboardAttentionRecords,
-  dashboardNavigationTarget,
-  dispatchIssueQueueAction,
   evaluationEvidenceModel,
   formatUsd,
   formatUsdPerToken,
-  issueQueueAction,
-  issueQueueMutation,
   isCommandSearchShortcut,
   latestRepositoryIndexTimestamp,
   parseConsoleHash,
-  parseStoredChecklist,
   providerHasConfiguredApiKey,
-  reviewChecklistStorageKey,
   repositoryMatchesId,
   securityEvidencePresentation,
-  validationEvidencePresentation,
-  viewSupportsSearch
+  validationEvidencePresentation
 } from "./operator-console-state.ts";
-
-const baseIssue: IssueResponse = {
-  id: "issue-1",
-  repository_id: "repo-1",
-  number: 1,
-  title: "Repair routing",
-  issue_type: "bug",
-  complexity: "medium",
-  risk_score: 40,
-  status: "agent_ready",
-  created_at: "2026-07-13T00:00:00Z"
-};
 
 test("entity detail hashes round-trip identifiers for every audited entity", () => {
   const cases = [
@@ -74,81 +52,6 @@ test("settings hashes preserve the selected tab", () => {
     entityId: null,
     settingsTab: "Tool Permissions"
   });
-});
-
-test("dashboard task and timeline actions target the queue and identified run trace", () => {
-  assert.deepEqual(dashboardNavigationTarget("view-all-tasks"), {
-    view: "issues",
-    entityId: null,
-    issuesMode: "queue"
-  });
-  const timeline = dashboardNavigationTarget("open-full-timeline", "run-9");
-  assert.deepEqual(timeline, { view: "run-trace", entityId: "run-9", issuesMode: null });
-  assert.equal(consoleHash(timeline.view, { entityId: timeline.entityId }), "runs/run-9/trace");
-});
-
-test("task queue labels dispatch only their matching handler", () => {
-  const called: string[] = [];
-  const handlers = {
-    generatePlan: () => called.push("generate"),
-    approvePlan: () => called.push("approve"),
-    openRun: (runId: string) => called.push(`run:${runId}`),
-    openIssue: () => called.push("issue")
-  };
-
-  assert.deepEqual(issueQueueAction(baseIssue), { kind: "generate-plan", label: "Generate plan" });
-  dispatchIssueQueueAction(baseIssue, handlers);
-
-  const awaiting = {
-    ...baseIssue,
-    plan: { id: "plan-1", approval_status: "waiting_for_approval", version: 1, approved_at: null, plan: {} }
-  };
-  assert.deepEqual(issueQueueAction(awaiting), { kind: "approve-plan", label: "Approve plan" });
-  dispatchIssueQueueAction(awaiting, handlers);
-
-  const running = {
-    ...awaiting,
-    plan: { ...awaiting.plan, approval_status: "approved" },
-    run: { id: "run-1", state: "WAIT_FOR_CI", total_tokens: 0, total_cost: 0, started_at: "2026-07-13T00:00:00Z", completed_at: null }
-  };
-  assert.deepEqual(issueQueueAction(running), { kind: "open-run", label: "Open run" });
-  dispatchIssueQueueAction(running, handlers);
-
-  const review = { ...awaiting, plan: { ...awaiting.plan, approval_status: "approved" } };
-  assert.deepEqual(issueQueueAction(review), { kind: "open-issue", label: "Review issue" });
-  dispatchIssueQueueAction(review, handlers);
-
-  assert.deepEqual(called, ["generate", "approve", "run:run-1", "issue"]);
-});
-
-test("task queue mutations use the exact endpoint, method, and empty payload for their labels", () => {
-  assert.deepEqual(issueQueueMutation(baseIssue, "generate-plan"), {
-    method: "POST",
-    path: "/issues/issue-1/plan",
-    body: undefined
-  });
-  const awaiting = {
-    ...baseIssue,
-    plan: { id: "plan/1", approval_status: "draft", version: 1, approved_at: null, plan: {} }
-  };
-  assert.deepEqual(issueQueueMutation(awaiting, "approve-plan"), {
-    method: "POST",
-    path: "/plans/plan%2F1/approve",
-    body: undefined
-  });
-});
-
-test("PR activity records produce a concrete pull-request navigation target", () => {
-  const item: ActivityItem = {
-    source: "pull_request",
-    action: "PR #3",
-    status: "draft",
-    created_at: "2026-07-13T00:00:00Z",
-    entity_type: "pull_request",
-    entity_id: "pr-3",
-    metadata: {}
-  };
-  assert.deepEqual(activityNavigationTarget(item), { kind: "pull-request", entityId: "pr-3" });
 });
 
 function prFixture(overrides: Partial<PullRequestSummary> = {}): PullRequestSummary {
@@ -219,13 +122,6 @@ test("CI evidence preserves pending and unknown conclusions instead of coercing 
   assert.equal(ciAnalysisConclusion("running"), "pending");
   assert.equal(ciAnalysisConclusion("unsupported-provider-state"), "unknown");
   assert.equal(ciAnalysisConclusion(null), "unknown");
-});
-
-test("review checklist storage is scoped to PR and patch and ignores stale items", () => {
-  const pr = prFixture();
-  assert.equal(reviewChecklistStorageKey(pr), "repopilot-review-checklist:pr-1:patch-1");
-  assert.deepEqual([...parseStoredChecklist('["Keep", "Stale", 42]', ["Keep", "Other"])], ["Keep"]);
-  assert.deepEqual([...parseStoredChecklist("not-json", ["Keep"])], []);
 });
 
 test("live runtime statistics include only valid completed runs", () => {
@@ -300,71 +196,12 @@ test("canonical repository aliases support stable filtering and latest sync evid
   ]), "2026-07-13T08:00:00Z");
 });
 
-test("needs-attention records deduplicate issue, run, and PR lifecycle aliases before slicing", () => {
-  const issue = {
-    ...baseIssue,
-    plan: { id: "plan-1", approval_status: "waiting_for_approval", version: 1, approved_at: null, plan: {} }
-  };
-  const run: RunSummary = {
-    id: "run-1",
-    issue_id: issue.id,
-    plan_id: "plan-1",
-    state: "FAILED",
-    model_used: "mock",
-    total_tokens: 0,
-    total_cost: 0,
-    started_at: "2026-07-13T00:00:00Z",
-    completed_at: "2026-07-13T00:01:00Z",
-    latest_step: null,
-    latest_step_status: null,
-    validation_statuses: []
-  };
-  const pr = prFixture({
-    run_id: run.id,
-    ci_status: "failure",
-    issue: { id: issue.id, number: issue.number, title: issue.title, status: issue.status }
-  });
-  const separateIssue = { ...baseIssue, id: "issue-2", number: 2, title: "Separate approval", plan: issue.plan };
-
-  const records = dashboardAttentionRecords([issue, separateIssue], [run], [pr]);
-
-  assert.equal(records.length, 2);
-  assert.equal(records[0]?.kind, "pull-request");
-  assert.equal(records[0]?.detail, "CI failed");
-  assert.equal(records[1]?.entityId, "issue-2");
-});
-
-test("active refresh manifests include every visible dependency", () => {
-  const repositoryKeys = activeRefreshKeys("repository-detail");
-  assert.equal(repositoryKeys.has("runs"), true);
-  assert.equal(repositoryKeys.has("issues"), true);
-  assert.equal(repositoryKeys.has("pullRequests"), true);
-  assert.equal(repositoryKeys.has("installations"), true);
-
-  const evaluationKeys = activeRefreshKeys("evaluations");
-  assert.equal(evaluationKeys.has("evalReports"), true);
-  assert.equal(evaluationKeys.has("repositories"), true);
-  assert.equal(evaluationKeys.has("runs"), true);
-
-  const securityKeys = activeRefreshKeys("security");
-  assert.equal(securityKeys.has("policy"), true);
-  assert.equal(securityKeys.has("securityFindings"), true);
-
-  const profileKeys = activeRefreshKeys("profile");
-  assert.equal(profileKeys.has("activitySummary"), true);
-
-  assert.equal(activeRefreshKeys("settings", "Models").has("modelCatalog"), true);
-  assert.equal(activeRefreshKeys("settings", "GitHub").has("installations"), true);
-});
-
-test("search shortcuts are bounded, cross-platform, and limited to searchable views", () => {
+test("search shortcuts are bounded and cross-platform across the workspace", () => {
   assert.equal(isCommandSearchShortcut({ key: "k", metaKey: true }), true);
   assert.equal(isCommandSearchShortcut({ key: "K", ctrlKey: true }), true);
   assert.equal(isCommandSearchShortcut({ key: "k", metaKey: true, altKey: true }), false);
   assert.equal(isCommandSearchShortcut({ key: "j", metaKey: true }), false);
   assert.equal(boundedSearchQuery("abcdef", 4), "abcd");
-  assert.equal(viewSupportsSearch("repositories"), true);
-  assert.equal(viewSupportsSearch("settings"), false);
 });
 
 test("provider-reported costs and catalog rates are formatted explicitly as USD", () => {
@@ -383,14 +220,15 @@ test("configured provider API key state follows the selected provider only", () 
   assert.equal(providerHasConfiguredApiKey([], "openrouter"), false);
   assert.equal(providerHasConfiguredApiKey(configuredProviders, null), false);
 
-  const source = readFileSync(new URL("../operator-console.tsx", import.meta.url), "utf8");
+  const source = readFileSync(new URL("../settings-models.tsx", import.meta.url), "utf8");
   assert.equal(source.includes("config?.configured_api_key_providers"), true);
   assert.equal(source.includes("placeholder={selectedProviderHasConfiguredKey"), true);
   assert.equal(source.includes("config?.api_key_configured ? \"Already configured"), false);
 });
 
 test("audited controls retain native button/list semantics and explicit tab/select names", () => {
-  const source = readFileSync(new URL("../operator-console.tsx", import.meta.url), "utf8");
+  const source = ["workbench", "tasks", "tools", "reviews", "navigation"].map(name =>
+    readFileSync(new URL("../" + name + ".tsx", import.meta.url), "utf8")).join("\n");
   assert.equal(source.includes('role="listitem"'), false);
   assert.equal(source.includes('role="tablist"'), true);
   assert.equal(source.includes("aria-selected={"), true);
@@ -399,11 +237,11 @@ test("audited controls retain native button/list semantics and explicit tab/sele
   assert.equal(source.includes('aria-label="Filter audit records by risk"'), true);
 });
 
-test("initial request manifest excludes unused telemetry and the deferred model catalog", () => {
-  const paths: string[] = Object.values(INITIAL_DASHBOARD_REQUEST_PATHS);
-  assert.equal(paths.includes("/health"), false);
-  assert.equal(paths.includes("/metrics/overview"), false);
-  assert.equal(paths.includes("/webhooks/events"), false);
-  assert.equal(paths.includes("/settings/models/catalog"), false);
-  assert.equal(INITIAL_DASHBOARD_REQUEST_PATHS.activities, "/activity?limit=20");
+test("bootstrap makes one authenticated workspace request and does not forward unrelated cookies", () => {
+  const page = readFileSync(new URL("../page.tsx", import.meta.url), "utf8");
+  assert.equal(workspacePath, "/workspace");
+  assert.equal(page.match(/await request</g)?.length, 1);
+  assert.ok(page.includes("request<Workspace>(workspacePath"));
+  assert.ok(page.includes('get("repopilot_session")'));
+  assert.ok(!page.includes('get("cookie")'));
 });

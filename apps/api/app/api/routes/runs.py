@@ -16,6 +16,9 @@ from repopilot_contracts import (
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
+
+from app.services.latest import latest_ids
 
 from app.core.config import settings
 from app.db.models import AgentRun, AgentStep, Issue, Plan, RepositoryIndex, ValidationResult as DbValidationResult
@@ -27,7 +30,9 @@ from app.services.auth import CurrentUser, get_current_user
 from app.services.authorization import require_role, require_run_access
 from app.services.implementation_agent import ImplementationAgent
 from app.services.observability import ObservabilityService
-from app.services.planning import approved_plan_hash_matches
+from app.services.planning import approved_plan_hash_matches, verify_plan_model
+from app.services.queue_health import dispatch_blocker, worker_status
+from app.services.source_identity import current_index, require_indexed_source, verify_plan_source
 from app.services.run_orchestrator import RunOrchestrationError, RunOrchestrator
 from app.services.sandbox import SandboxRunner
 from app.services.security_envelope import rate_limit, redact_text, stable_json_hash
@@ -78,14 +83,16 @@ async def list_runs(
         return []
     run_ids = [run.id for run in runs]
     step_rows = await db.execute(
-        select(AgentStep)
-        .where(AgentStep.run_id.in_(run_ids))
-        .order_by(AgentStep.run_id, AgentStep.created_at.desc())
+        select(AgentStep).options(load_only(AgentStep.run_id, AgentStep.step_name, AgentStep.status))
+        .where(AgentStep.id.in_(latest_ids(AgentStep, AgentStep.run_id, AgentStep.created_at, AgentStep.run_id.in_(run_ids))))
     )
     latest_steps: dict[UUID, AgentStep] = {}
     for step in step_rows.scalars().all():
         latest_steps.setdefault(step.run_id, step)
-    validation_rows = await db.execute(select(DbValidationResult).where(DbValidationResult.run_id.in_(run_ids)))
+    validation_rows = await db.execute(
+        select(DbValidationResult).options(load_only(DbValidationResult.run_id, DbValidationResult.status))
+        .where(DbValidationResult.run_id.in_(run_ids))
+    )
     validations_by_run: dict[UUID, list[DbValidationResult]] = {}
     for validation in validation_rows.scalars().all():
         validations_by_run.setdefault(validation.run_id, []).append(validation)
@@ -146,10 +153,9 @@ async def execute_run_to_external_boundary(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     run = await require_run_access(db, run_id=run_id, current_user=current_user, action="write")
-    await _require_approved_plan(db, run)
+    run = await _require_dispatchable(db, run)
     if run.state not in {AgentRunState.WAIT_FOR_APPROVAL.value, AgentRunState.CREATE_BRANCH.value}:
         raise HTTPException(status_code=409, detail=f"Run cannot be orchestrated from state {run.state}.")
-    await db.execute(select(AgentRun.id).where(AgentRun.id == run.id).with_for_update())
     active = await db.scalar(
         select(AgentStep)
         .where(
@@ -165,7 +171,7 @@ async def execute_run_to_external_boundary(
         AgentStep(
             run_id=run.id,
             step_name="ORCHESTRATE_RUN",
-            output_json={"phase": "queued", "target_boundary": "WAIT_FOR_CI"},
+            output_json={"phase": "queued", "target_boundary": "REVIEW"},
             status="queued",
         )
     )
@@ -176,7 +182,7 @@ async def execute_run_to_external_boundary(
         action="run.orchestration_queued",
         entity_type="agent_run",
         entity_id=str(run.id),
-        metadata={"target_boundary": "WAIT_FOR_CI"},
+        metadata={"target_boundary": "REVIEW"},
     )
     await db.commit()
     try:
@@ -196,7 +202,7 @@ async def execute_run_to_external_boundary(
     return {
         "status": "queued",
         "run_id": str(run.id),
-        "message": "Implementation, validation, security, and draft-PR stages were queued through the CI boundary.",
+        "message": "Queued implementation and checks. Publishing to GitHub requires a separate action.",
     }
 
 
@@ -207,7 +213,8 @@ async def retry_blocked_run(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
-    await require_run_access(db, run_id=run_id, current_user=current_user, action="write")
+    run = await require_run_access(db, run_id=run_id, current_user=current_user, action="write")
+    await _require_dispatchable(db, run)
     try:
         retry_run = await RunOrchestrator().create_retry_run(db, run_id=run_id, actor_id=current_user.username)
     except RunOrchestrationError as exc:
@@ -216,7 +223,7 @@ async def retry_blocked_run(
         AgentStep(
             run_id=retry_run.id,
             step_name="ORCHESTRATE_RUN",
-            output_json={"phase": "queued", "target_boundary": "WAIT_FOR_CI", "retry_of_run_id": str(run_id)},
+            output_json={"phase": "queued", "target_boundary": "REVIEW", "retry_of_run_id": str(run_id)},
             status="queued",
         )
     )
@@ -250,16 +257,29 @@ async def stop_run(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
     run = await require_run_access(db, run_id=run_id, current_user=current_user, action="write")
+    run = await db.get(AgentRun, run.id, with_for_update=True, populate_existing=True)
+    if run.state in {"WAIT_FOR_CI", "READY_FOR_REVIEW", "LOCAL_REVIEW", "LOCAL_REVIEWED", "MERGED_OR_CLOSED"}:
+        raise HTTPException(status_code=409, detail="Execution has finished. Review the result instead.")
     try:
         await transition_run(
             db,
             run=run,
             next_state="CANCELLED",
             actor_type="user",
+            actor_id=current_user.username,
             reason="User requested run stop.",
         )
     except InvalidStateTransition as exc:
         raise HTTPException(status_code=409, detail={"error": str(exc), "next_states": next_states(run.state)}) from exc
+    dispatch = await db.scalar(
+        select(AgentStep.status).where(AgentStep.run_id == run_id, AgentStep.step_name == "ORCHESTRATE_RUN")
+        .order_by(AgentStep.created_at.desc(), AgentStep.id.desc()).limit(1)
+    )
+    if dispatch in {"queued", "running"}:
+        db.add(AgentStep(
+            run_id=run_id, step_name="ORCHESTRATE_RUN", status="cancelled",
+            output_json={"phase": "stopped", "boundary": "CANCELLED", "reason": "Stopped by the operator."},
+        ))
     await db.commit()
     return {"status": "accepted", "run_id": str(run_id), "message": "Run was cancelled."}
 
@@ -431,7 +451,10 @@ async def open_draft_pr(
 ) -> dict[str, object]:
     await require_run_access(db, run_id=run_id, current_user=current_user, action="write")
     try:
-        result = await DraftPullRequestService().open_draft_pr(db, run_id=run_id, request=request)
+        result = await DraftPullRequestService().open_draft_pr(
+            db, run_id=run_id, request=request, reviewer=current_user,
+            allow_github_write=bool(request and request.confirmed_patch_hash),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return result.model_dump(mode="json")
@@ -523,14 +546,41 @@ async def _resolve_implementation_workspace(
     return request.model_copy(update={"workspace_path": index.source_path})
 
 
+async def _require_dispatchable(db: AsyncSession, run: AgentRun) -> AgentRun:
+    if run.issue_id is None:
+        raise HTTPException(status_code=409, detail="Run has no linked task.")
+    # Match the task → run lock order used when superseding plans.
+    await db.execute(select(Issue.id).where(Issue.id == run.issue_id).with_for_update())
+    current = await db.get(AgentRun, run.id, populate_existing=True, with_for_update=True)
+    latest = await db.scalar(
+        select(AgentRun.id).where(AgentRun.issue_id == run.issue_id)
+        .order_by(AgentRun.started_at.desc(), AgentRun.id.desc()).limit(1)
+    )
+    if current is None or current.id != latest:
+        raise HTTPException(status_code=409, detail="A newer run exists. Open the current task.")
+    await _require_approved_plan(db, current)
+    if reason := dispatch_blocker(await worker_status()):
+        raise HTTPException(status_code=503, detail=reason)
+    return current
+
+
 async def _require_approved_plan(db: AsyncSession, run: AgentRun) -> None:
     if run.plan_id is None:
         raise HTTPException(status_code=409, detail="Run has no approved plan")
     plan = await db.get(Plan, run.plan_id)
     if plan is None or plan.approval_status != "approved":
         raise HTTPException(status_code=409, detail="Run cannot start until its plan is approved")
-    if not approved_plan_hash_matches(plan):
+    if not approved_plan_hash_matches(plan) or plan.issue_id != run.issue_id:
         raise HTTPException(status_code=409, detail="Approved plan hash no longer matches the current plan")
+    try:
+        verify_plan_model(plan)
+        if "source" in plan.plan_json:
+            await verify_plan_source(db, plan)
+        else:
+            issue = await db.get(Issue, plan.issue_id)
+            require_indexed_source(await current_index(db, issue.repository_id) if issue else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _server_tool_request(

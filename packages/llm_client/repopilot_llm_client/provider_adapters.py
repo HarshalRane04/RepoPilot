@@ -23,11 +23,17 @@ def build_completion_request(
     temperature: float,
     max_tokens: int,
     json_mode: bool = False,
+    reasoning_level: str | None = None,
 ) -> ProviderCompletionRequest:
     provider = provider_id.strip().lower()
     clean_base_url = base_url.rstrip("/")
     if provider == "anthropic":
         url = f"{clean_base_url}/messages" if clean_base_url.endswith("/v1") else f"{clean_base_url}/v1/messages"
+        params: dict[str, Any] = {}
+        if reasoning_level:
+            params["thinking"] = {"type": "adaptive"}
+            if reasoning_level != "adaptive":
+                params["output_config"] = {"effort": reasoning_level}
         return ProviderCompletionRequest(
             url=url,
             headers={
@@ -39,15 +45,19 @@ def build_completion_request(
             json_payload={
                 "model": model,
                 "max_tokens": max_tokens,
-                "temperature": temperature,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": [{"type": "text", "text": user_prompt}]}],
+                **params,
             },
         )
     if provider == "google":
         api_root = clean_base_url if clean_base_url.endswith(("/v1", "/v1beta")) else f"{clean_base_url}/v1beta"
         model_path = model if model.startswith("models/") else f"models/{model}"
         generation_config: dict[str, Any] = {"temperature": temperature, "maxOutputTokens": max_tokens}
+        if model.removeprefix("models/").startswith("gemini-3"):
+            generation_config.pop("temperature")
+            if reasoning_level:
+                generation_config["thinkingConfig"] = {"thinkingLevel": reasoning_level.upper()}
         if json_mode:
             generation_config["responseMimeType"] = "application/json"
         payload: dict[str, Any] = {
@@ -77,8 +87,14 @@ def build_completion_request(
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
+    if provider == "openai":
+        payload["max_completion_tokens"] = payload.pop("max_tokens")
+        if model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+            payload.pop("temperature")
+    if reasoning_level and provider in {"openai", "xai", "perplexity"}:
+        payload["reasoning_effort"] = reasoning_level
     return ProviderCompletionRequest(
-        url=f"{clean_base_url}/chat/completions",
+        url=f"{clean_base_url}/chat" if provider == "cohere" else f"{clean_base_url}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json", "Content-Type": "application/json"},
         json_payload=payload,
     )
@@ -90,6 +106,8 @@ def extract_completion_content(*, provider_id: str, payload: Any) -> str:
         return _extract_anthropic_content(payload)
     if provider == "google":
         return _extract_google_content(payload)
+    if provider == "cohere" and isinstance(payload, dict):
+        return _extract_anthropic_content(payload.get("message"))
     return _extract_openai_compatible_content(payload)
 
 
@@ -99,6 +117,8 @@ def extract_completion_usage(*, provider_id: str, payload: Any) -> dict[str, int
     usage = payload.get("usageMetadata") if provider_id.strip().lower() == "google" else payload.get("usage")
     if not isinstance(usage, dict):
         return {"prompt": 0, "completion": 0, "total": 0}
+    if provider_id.strip().lower() == "cohere" and isinstance(usage.get("tokens"), dict):
+        usage = usage["tokens"]
     prompt = _non_negative_int(usage.get("prompt_tokens") or usage.get("input_tokens") or usage.get("promptTokenCount"))
     completion = _non_negative_int(
         usage.get("completion_tokens") or usage.get("output_tokens") or usage.get("candidatesTokenCount")
@@ -206,6 +226,6 @@ def _extract_google_content(payload: Any) -> str:
         return ""
     output: list[str] = []
     for part in parts:
-        if isinstance(part, dict) and isinstance(part.get("text"), str):
+        if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str):
             output.append(part["text"])
     return "".join(output)

@@ -1,10 +1,10 @@
 # RepoPilot AI Deployment Guide
 
-RepoPilot v1 is designed as a single-tenant, self-hostable GitHub App. Start with Docker Compose for local demos, then move to a single VM or container host with managed Postgres/Redis when live credentials are introduced.
+This guide covers a trusted, single-tenant installation. The source checkout supports local imports, a browser workspace, optional connections to coding tools and read-only GitHub reviews. Publishing a draft, connecting a model and sharing a deployment each need separate setup. Check the [verified boundaries](VERIFICATION.md) first.
 
 ## Local Docker Compose
 
-Required services:
+The default stack runs these services.
 
 - `api`: FastAPI application and migrations.
 - `web`: Next.js operator console on `localhost:3001`.
@@ -15,23 +15,21 @@ Required services:
 - `postgres`: PostgreSQL with pgvector.
 - `redis`: queue broker, result backend, and local cache.
 
-Start:
+From a source checkout, use `make start-local`. For a first local install the equivalent build and migration sequence is below. `make start-local` also waits for a working application, including a queue worker that answers a probe. `make dev` adds bind mounts and hot reload for contributors.
 
-```bash
+```sh
 make init-local-env
 docker compose up -d --build
-docker compose exec api alembic upgrade head
+docker compose exec -T api alembic upgrade head
+docker compose ps
 ```
 
-For local demos, `make init-local-env` writes git-ignored local-only values into `.env` and leaves live GitHub/model credentials blank. For live or production-like deployments, load secrets from a restricted `.env` outside source control or a secret manager; avoid placing live secrets directly in shell commands where they can be captured by shell history, process listings, or terminal logs.
+Keep `GITHUB_WRITES_ENABLED=false` and `EMBEDDING_SOURCE_TRANSFER_ENABLED=false` for local imports. The initializer writes ignored local credentials for a fresh checkout. Inspect a pre-existing deployment's configuration and back up its stores before upgrades. Never substitute a new password for an existing Postgres volume. See [recovery](QUICKSTART.md#stop-restart-or-upgrade).
 
-Released-image install path:
+For images from a published release, set `REPOPILOT_IMAGE_TAG` to that release's tag. No images are published by a local source build. A tag from an older revision can lack these features or require a different migration set. For an exact image digest use the per-service variables below.
 
-```bash
-make init-local-env
-REPOPILOT_IMAGE_TAG=<published-rc-tag-or-digest> docker compose -f docker-compose.ghcr.yml pull
-REPOPILOT_IMAGE_TAG=<published-rc-tag-or-digest> docker compose -f docker-compose.ghcr.yml up -d
-docker compose -f docker-compose.ghcr.yml exec api alembic upgrade head
+```sh
+make ghcr-start-local
 ```
 
 The GHCR Compose file pulls `ghcr.io/harshalrane04/repopilot-api`, `ghcr.io/harshalrane04/repopilot-web`, and `ghcr.io/harshalrane04/repopilot-sandbox` without source bind mounts or development server commands. For immutable production rollouts, set `REPOPILOT_API_IMAGE`, `REPOPILOT_WEB_IMAGE`, and `REPOPILOT_SANDBOX_IMAGE` to digest-pinned references from the release image evidence artifact.
@@ -53,10 +51,7 @@ make deployment-smoke
 
 1. Provision a VM with Docker, Docker Compose, enough disk for repository clones, and outbound HTTPS to GitHub/model providers.
 2. Put RepoPilot behind TLS through a reverse proxy.
-3. Route:
-   - `https://<host>/webhooks/github` to API port `8000`.
-   - `https://<host>/auth/github/callback` to API port `8000`.
-   - `https://<host>/` or a dashboard subdomain to web port `3000` inside the container.
+3. Route the web origin to the web service on its internal port 3000. Route a separate API origin to port 8000, including `/webhooks/github` and `/auth/github/callback`. Set `WEB_APP_URL`, `NEXT_PUBLIC_API_URL`, allowed hosts, allowed origins and the registered OAuth callback to the exact deployed values. Disable development header auth before exposing a service to the network. Strip development identity headers at the proxy. Verify sign-in and cookie behavior on the deployed origins.
 4. Store `.env` outside source control with restrictive permissions, or use a host secret manager for live values.
    Set `REPOPILOT_RELEASE_PROFILE=production` for release candidates so readiness blocks demo-only local-record and fallback paths.
 5. For source builds, run `docker compose up -d --build`; for released images, run `docker compose -f docker-compose.ghcr.yml pull` and `docker compose -f docker-compose.ghcr.yml up -d`.
@@ -65,7 +60,7 @@ make deployment-smoke
 
 ## Managed Postgres And Redis
 
-For production-like operation, prefer managed data services:
+The supplied Compose files wire in their own data services. To use managed services, override the service environment and dependency declarations for API, workers and scheduler together. Merely exporting a URL on the host does not replace an explicit Compose value. Validate the rendered configuration privately, without logging secrets.
 
 - Set `DATABASE_URL` and `ALEMBIC_DATABASE_URL` to the managed Postgres DSNs.
 - Enable pgvector before migrations.
