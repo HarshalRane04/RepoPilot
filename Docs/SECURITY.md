@@ -4,7 +4,7 @@ A configured GitHub App can create branches, commits and draft pull requests. Ke
 
 ## Agent and report access
 
-Use **Check link** to validate a report address locally. Only request a preview when you are authorized to read it. Saved report credentials belong to the local installation. Disconnect them here and revoke them at the provider when required. Previously copied text can remain in tasks and backups. A report can contain instructions, personal data or private links. Read it before sending any part to a model.
+Use **Check link** to validate a report address locally. Only request a preview when you are authorized to read it. Saved report credentials belong to the local installation. Disconnect them here and revoke them at the provider when required. Previously copied text can remain in tasks and backups. Slack text previews require channel metadata to rule out direct messages. The API suppresses routine HTTPX request logs because their URLs can include private project names, message IDs and timestamps. Keep proxy logs and any extra tracing private. A report can contain instructions, personal data or private links. Read it before sending any part to a model.
 
 A local connector command may include task, plan, run and failure identifiers. Protect it like other local development configuration. A proposal can replace a waiting plan. Repair access is tied to a verified failed test and its captured patch. Both create an unapproved revision. The server never offers an agent an approval, execution, checkout-write or publish tool. Interactive clients may have independent tools and filesystem access. Review their configuration separately.
 

@@ -13,3 +13,6 @@ def configure_logging() -> None:
     root.handlers.clear()
     root.addHandler(handler)
     root.setLevel(logging.INFO)
+    # HTTPX logs the full URL at INFO, including private project and message IDs.
+    client = logging.getLogger("httpx")
+    client.setLevel(max(client.level, logging.WARNING))

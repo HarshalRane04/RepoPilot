@@ -18,6 +18,7 @@ from app.services.security_envelope import rate_limiter
 LINEAR = "https://linear.app/sky/issue/DEV-14"
 SLACK = "https://sky.slack.com/archives/C12345678/p1584210000520100"
 THREAD = SLACK + "?thread_ts=1584210000.000001&cid=C12345678"
+CHANNEL = {"id": "C12345678", "is_channel": True, "is_im": False, "is_mpim": False, "is_member": True}
 GITHUB = "https://github.com/org/app/issues/35"
 KEY = "lin_api_" + "mock" * 10
 TOKEN = "xoxb-" + "fake" * 12
@@ -93,7 +94,9 @@ def test_reject_partial_or_mismatched_graphql(result, status):
 
 
 @pytest.mark.parametrize("link", [SLACK, THREAD])
-def test_slack_auth_and_timestamp_scope(link):
+@pytest.mark.parametrize("legacy_group", [False, True])
+def test_slack_auth_and_timestamp_scope(link, legacy_group, caplog):
+    channel = "G12345678" if legacy_group else "C12345678"
     calls = []
 
     def handler(req):
@@ -105,7 +108,14 @@ def test_slack_auth_and_timestamp_scope(link):
             return httpx.Response(200, json={"ok": True, "url": "https://sky.slack.com/"})
         params = req.url.params
         assert req.method == "GET"
-        assert params["channel"] == "C12345678" and params["latest"] == "1584210000.520100"
+        if req.url.path == "/api/conversations.info":
+            assert dict(params) == {"channel": channel}
+            return httpx.Response(200, json={"ok": True, "channel": {
+                **CHANNEL, "id": channel, "is_group": legacy_group, "is_channel": not legacy_group,
+                "topic": {"value": "Exclude topic"}, "purpose": {"value": "Exclude purpose"},
+            }})
+        assert params["channel"] == channel and params["latest"] == "1584210000.520100"
+        assert params["oldest"] == params["latest"]
         assert params["inclusive"] == "true"
         if link == THREAD:
             assert req.url.path == "/api/conversations.replies"
@@ -118,9 +128,54 @@ def test_slack_auth_and_timestamp_scope(link):
              **({"thread_ts": params["ts"]} if link == THREAD else {})},
         ]})
 
-    result = fetch(link, handler, TOKEN)
-    assert result["text"] == "Fix & test" and "private" not in str(result)
-    assert len(calls) == 2
+    result = fetch(link.replace(CHANNEL["id"], channel), handler, TOKEN)
+    assert result["text"] == "Fix & test" and "private" not in str(result) and "Exclude" not in str(result)
+    method = "replies" if link == THREAD else "history"
+    assert calls == ["/api/auth.test", "/api/conversations.info", f"/api/conversations.{method}"]
+    assert channel not in caplog.text and "1584210000.520100" not in caplog.text
+
+
+@pytest.mark.parametrize(("url", "metadata"), [
+    (SLACK, {**CHANNEL, "is_mpim": True}),
+    (THREAD, {**CHANNEL, "is_im": True}),
+    (THREAD.replace("C12345678", "G12345678"), {**CHANNEL, "id": "G12345678", "is_mpim": True, "is_group": True}),
+    (SLACK, {**CHANNEL, "id": "C87654321"}),
+    (THREAD, {**CHANNEL, "is_member": False}),
+    (SLACK, {**CHANNEL, "is_channel": False}),
+    (THREAD, {**CHANNEL, "is_im": "false"}),
+    (SLACK, {k: v for k, v in CHANNEL.items() if k != "is_mpim"}),
+    (SLACK, None),
+])
+def test_slack_blocks_ambiguous_or_nonchannel_metadata_before_reading_text(url, metadata):
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path == "/api/auth.test":
+            return httpx.Response(200, json={"ok": True, "url": "https://sky.slack.com/"})
+        if req.url.path == "/api/conversations.info":
+            return httpx.Response(200, json={"ok": True, "channel": metadata})
+        return httpx.Response(200, json={"ok": True, "messages": [
+            {"type": "message", "ts": "1584210000.520100", "thread_ts": "1584210000.000001", "text": "Excluded"},
+        ]})
+
+    with pytest.raises(ReportError) as error:
+        fetch(url, handler, TOKEN)
+    assert error.value.status == 403 and "Excluded" not in str(error.value)
+    assert calls == ["/api/auth.test", "/api/conversations.info"]
+
+
+def test_slack_explains_missing_channel_read_scope_before_requesting_history():
+    def handler(req):
+        if req.url.path == "/api/auth.test":
+            return httpx.Response(200, json={"ok": True, "url": "https://sky.slack.com/"})
+        assert req.url.path == "/api/conversations.info"
+        return httpx.Response(200, json={"ok": False, "error": "missing_scope", "needed": "mpim:read"})
+
+    with pytest.raises(ReportError) as error:
+        fetch(SLACK, handler, TOKEN)
+    assert error.value.status == 403 and "channels:read" in str(error.value)
+    assert "groups:read" in str(error.value) and "mpim:read" not in str(error.value)
 
 
 @pytest.mark.parametrize(("workspace", "message", "status"), [
@@ -135,6 +190,8 @@ def test_slack_never_falls_back_to_another_message(workspace, message, status):
         if req.url.path == "/api/auth.test":
             return httpx.Response(200, json={"ok": True, "url": f"https://{workspace}.slack.com/"})
         assert workspace == "sky"
+        if req.url.path == "/api/conversations.info":
+            return httpx.Response(200, json={"ok": True, "channel": CHANNEL})
         return httpx.Response(200, json=message)
 
     with pytest.raises(ReportError) as error:

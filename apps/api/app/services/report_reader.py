@@ -251,6 +251,11 @@ async def _slack(client: httpx.AsyncClient, ref: ReportLink, token: str) -> dict
         error = str(response.get("error", ""))
         if error in {"ratelimited", "rate_limited"}:
             raise _throttled()
+        if error == "missing_scope" and method == "conversations.info":
+            raise ReportError(
+                "Slack could not verify the channel. Use channels:read for a public channel or "
+                "groups:read for a private one. Direct messages are excluded.", 403,
+            )
         if error in {"missing_scope", "not_in_channel", "channel_not_found", "not_allowed_token_type"}:
             raise ReportError("Slack cannot read this channel. Check bot membership and history scopes.", 403)
         if error in {"thread_not_found", "message_not_found"}:
@@ -262,10 +267,20 @@ async def _slack(client: httpx.AsyncClient, ref: ReportLink, token: str) -> dict
     if str(identity.get("url", "")).rstrip("/").lower() != "https://" + ref.workspace:
         raise ReportError("This Slack link belongs to a different workspace from the bot.", 403)
     channel = urlsplit(ref.url).path.split("/")[2]
-    common = {"channel": channel, "latest": ref.identifier, "inclusive": "true"}
+    # A group DM can have a channel-shaped ID. Check its type before asking for text.
+    info = (await read("conversations.info", channel=channel)).get("channel")
+    if (
+        not isinstance(info, dict) or info.get("id") != channel
+        or info.get("is_im") is not False or info.get("is_mpim") is not False
+        or (info.get("is_channel") is not True and info.get("is_group") is not True)
+    ):
+        raise ReportError("Use a verified Slack channel. Direct and group messages cannot be previewed.", 403)
+    if info.get("is_member", True) is not True:
+        raise ReportError("Choose a channel the Slack bot belongs to, or attach the link alone.", 403)
+    common = {"channel": channel, "oldest": ref.identifier, "latest": ref.identifier, "inclusive": "true"}
     if ref.thread:
         # Some responses include the thread parent. Return only the selected reply.
-        page = await read("conversations.replies", ts=ref.thread, oldest=ref.identifier, limit="2", **common)
+        page = await read("conversations.replies", ts=ref.thread, limit="2", **common)
     else:
         page = await read("conversations.history", limit="1", **common)
     messages = page.get("messages")

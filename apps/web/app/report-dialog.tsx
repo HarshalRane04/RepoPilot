@@ -40,8 +40,8 @@ const access = {
   },
   slack: {
     field: "Slack bot token",
-    help: "Use a bot in this channel with channels:history or groups:history. Replies depend on token permissions.",
-    url: "https://docs.slack.dev/reference/methods/conversations.history/",
+    help: "Use a bot in the channel. Public channels need channels:read and channels:history. Private channels need groups:read and groups:history.",
+    url: "https://docs.slack.dev/apis/web-api/using-the-conversations-api/",
   },
 };
 
@@ -143,7 +143,7 @@ export default function ReportDialog({ initial, current, hint, attach, close, re
       </div>}
       {!report && (link.can_read ? <form className="source-form" onSubmit={e => { e.preventDefault(); read(); }}>
         <p>{link.provider === "sentry" ? "Preview the issue summary without individual events." :
-          link.provider === "slack" ? "Preview just the linked channel message or reply." :
+          link.provider === "slack" ? "Preview one channel message or reply. RepoPilot checks the channel type first and excludes direct messages, including group DMs." :
           "Preview the title and description, or keep a link to the original issue."}</p>
         {publicReader(link.provider) && (link.can_use_installation || (link.provider !== "github" && status.data?.local_owner)) &&
           <label className="check"><input type="checkbox" checked={privateRead} disabled={action.pending} onChange={e => {

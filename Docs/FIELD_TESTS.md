@@ -31,7 +31,11 @@ The fixture required two symlinked helpers. `--git-link` now supports selected, 
 
 The first #531 correction fixed the original negative fractions, but four tests covering non-finite inputs still failed. Under **Checks → Repair with agent** the operator previewed four diagnostic lines and selected the failed copy of the planned file. A one-time Codex session read the selected lines and returned a new cumulative patch. The first attempt remained available. Access tied to the old failure expired. The new proposal needed a fresh approval and passed all 143 tests.
 
-A further probe with a stateful `__int__` showed that this green version performed the conversion twice. An edit through **Edit patch** converted each input once before comparing signs. The final version returned `7.0.0` with one conversion, passed the selected checks again and cleared the workspace scan. **Finish local review** and `--receive` brought the result back to the disposable checkout. A second application found nothing left to change. The Git index, untracked test, links and targets were preserved. A separate checkout drift test refused to overwrite a new local edit.
+A further probe with a stateful `__int__` showed that this green version performed the conversion twice. An edit through **Edit patch** converted each input once before comparing signs. The final version returned `7.0.0` with one conversion, passed the selected checks again and cleared the workspace scan.
+
+I also replayed all four attempts on the full historical copy, with the optional backend installed. The same 668-test suite recorded 16, four, zero and zero failures respectively. An independent counter returned 7 on its first conversion and 8 on its second. Passing it to major, minor and patch in separate calls produced `8.0.0`, `0.8.0` and `0.0.8` on v3. The v4 edit produced `7.0.0`, `0.7.0` and `0.0.7`. The counter check ran separately from the 668 tests.
+
+**Finish local review** and `--receive` brought the result back to the disposable checkout. A second application found nothing left to change. The Git index, untracked test, links and targets were preserved. A separate checkout drift test refused to overwrite a new local edit.
 
 ### Rechecking a revision should not require re-reading the whole patch
 
@@ -82,16 +86,18 @@ A repeatable version uses a small synthetic fixture through `make connector-clau
 
 A disposable API routed outbound report reads into controlled responses. In the browser I checked a Linear link, trimmed an excerpt, reloaded it, replaced the link with a Slack reply and appended just the selected text. The original title and text survived. The reader omitted the parent and attachments. Another Slack workspace could not reuse the credential. Same-workspace reuse worked for both readers. After disconnect and reload both showed that a key was required.
 
+A follow-up test supplied a group DM with a channel-shaped identifier. The earlier reader went directly to history or replies after checking the workspace. It also logged the channel ID and timestamp through HTTPX. The reader now checks [conversation type](https://docs.slack.dev/reference/methods/conversations.info/) before requesting any text, rejects uncertain metadata and filters ordinary outbound request URLs out of the API logs. Tests cover both modern and legacy IDs, one missing scope and an unrelated message at a different timestamp. These are controlled responses. Access to a live Slack workspace remains unverified.
+
 I exercised the same save, reuse and removal cycle through the API for GitLab, Jira and Sentry. Sentry included the summary and event count and excluded the event body. These checks used synthetic credentials. The API showed all five saved readers disconnected at the end. See the [Slack reply API](https://docs.slack.dev/reference/methods/conversations.replies/) and [Linear GraphQL documentation](https://linear.app/developers/graphql) for live account requirements.
 
 ## Local verification after the field fixes
 
 | Test | Result |
 | --- | --- |
-| `make api-test api-lint ui-truth-guard` | 1,027 API and service tests passed, Ruff and UI copy checks passed. |
+| `make api-test api-lint ui-truth-guard` | 1,039 API and service tests passed, Ruff and UI copy checks passed. |
 | `make web-test web-typecheck web-build` | 102 logic tests, 11 DOM tests, TypeScript and the production build passed. |
 | `make connector-test` | 14 connector protocol and native-client tests passed. |
-| Disposable Compose stack | All seven service checks, migration round trip, six local workflows, connector and installed Claude CLI smoke tests passed. The six workflows took 13.7 seconds excluding build and startup. |
+| Disposable Compose stack | All seven service checks, migration round trip, six local workflows, connector and installed Claude CLI smoke tests passed. The six workflows took 13.7 seconds in the first field run and 12.8 seconds after the Slack changes. Both exclude build and startup. |
 | Scripted model transport | Success, refused scope expansion, repair, cancellation and provider outage passed. A linked check investigation made zero model calls. Its repeated save returned the same note. Changing the note, approving or executing the completed attempt was refused. |
 
 The same synthetic benchmark as [the initial measurements](VERIFICATION.md) returned 33,031 bytes for the workspace and 1,338,183 bytes for the full issues endpoint with 100 tasks. Both median in-process times rounded to 7.7 ms across seven samples. The workspace fetches a summary page, while the full issues endpoint includes detailed plans. This measures initial payload size. No claim about production latency follows from it.
