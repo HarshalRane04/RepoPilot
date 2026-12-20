@@ -72,14 +72,15 @@ class PolicyEngine:
     config: PolicyConfig = field(default_factory=PolicyConfig)
 
     def evaluate_plan(self, plan: ImplementationPlan) -> PolicyDecision:
-        if len(plan.files_to_modify) > self.config.max_files_changed_without_approval:
+        paths = list(dict.fromkeys(plan.files_to_modify + plan.tests_to_add))
+        if len(paths) > self.config.max_files_changed_without_approval:
             return PolicyDecision(
                 decision=PolicyDecisionType.ESCALATE,
                 reason="Plan modifies more files than the default low-risk threshold.",
                 required_approvals=["maintainer"],
             )
 
-        high_risk_files = [path for path in plan.files_to_modify if self._is_high_risk_file(path)]
+        high_risk_files = [path for path in paths if self._is_high_risk_file(path)]
         if high_risk_files:
             return PolicyDecision(
                 decision=PolicyDecisionType.ESCALATE,
