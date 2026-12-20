@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
+
+from scripts.check_codeql_output import codeql_counts
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -14,6 +19,28 @@ def test_ci_workflow_runs_feature_branch_matrix_once_and_cancels_stale_runs() ->
     assert "github.event.pull_request.number || github.ref" in workflow
     assert "cancel-in-progress: true" in workflow
     assert workflow.count("timeout-minutes:") == 6
+
+
+def test_codeql_distinguishes_clean_results_from_an_empty_or_failed_analysis(tmp_path):
+    with pytest.raises(ValueError, match="No CodeQL"):
+        codeql_counts(tmp_path)
+    tool = {"driver": {"name": "CodeQL"}, "extensions": [{"rules": [{"id": "first"}, {"id": "second"}]}]}
+    run = {"tool": tool, "results": []}
+
+    def report(name, **updates):
+        payload = {"version": "2.1.0", "runs": [{**run, **updates}]}
+        (tmp_path / name).write_text(json.dumps(payload))
+
+    report("javascript.sarif")
+    assert codeql_counts(tmp_path) == (2, 0)
+    report("python.sarif", results=[{"ruleId": "second"}])
+    assert codeql_counts(tmp_path) == (4, 1)
+    report("python.sarif", tool={"driver": tool["driver"]})
+    with pytest.raises(ValueError, match="any rules"):
+        codeql_counts(tmp_path)
+    report("python.sarif", invocations=[{"executionSuccessful": False}])
+    with pytest.raises(ValueError, match="unsuccessful"):
+        codeql_counts(tmp_path)
 
 
 def test_ci_workflow_uploads_scanner_posture_evidence() -> None:

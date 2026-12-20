@@ -72,7 +72,7 @@ api-test: api-test-image
 	$(API_TEST_RUN) pytest -p no:cacheprovider apps/api/tests
 
 api-lint: api-test-image
-	$(API_TEST_RUN) ruff check apps/api/app apps/api/tests packages services/sandbox_runner scripts/repopilot.py scripts/workspace_smoke.py scripts/agent_smoke.py scripts/workspace_benchmark.py
+	$(API_TEST_RUN) ruff check apps/api/app apps/api/tests packages services/sandbox_runner scripts/check_codeql_output.py scripts/repopilot.py scripts/workspace_smoke.py scripts/agent_smoke.py scripts/workspace_benchmark.py
 
 web-test-image:
 	docker build --target development -t repopilot-web:test -f apps/web/Dockerfile .
