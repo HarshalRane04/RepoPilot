@@ -20,7 +20,9 @@ COPY packages/shared_contracts /opt/repopilot/packages/shared_contracts
 COPY packages/policy_engine /opt/repopilot/packages/policy_engine
 RUN pip install --no-cache-dir --no-deps --no-build-isolation \
     /opt/repopilot/packages/shared_contracts /opt/repopilot/packages/policy_engine && pip check
-COPY services/sandbox_runner/server.py /opt/repopilot/server.py
+# The checkout may have been created with umask 077. The non-root runner
+# must be able to read its entry point without being able to change it.
+COPY --chmod=0444 services/sandbox_runner/server.py /opt/repopilot/server.py
 
 RUN useradd --create-home --uid 10001 sandbox \
     && mkdir -p /workspace /tmp/repopilot-agent-workspaces /run/repopilot-sandbox \

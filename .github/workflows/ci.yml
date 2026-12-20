@@ -209,6 +209,18 @@ jobs:
           cache-dependency-path: integrations/mcp/package-lock.json
       - name: Test the local agent connector over stdio
         run: make connector-test
+      - name: Fetch Postgres and Redis images with bounded retries
+        run: |
+          set -euo pipefail
+          make init-local-env
+          for delay in 5 10; do
+            if docker compose pull --policy missing postgres redis; then
+              exit 0
+            fi
+            echo "Image download failed. Retrying in ${delay}s."
+            sleep "$delay"
+          done
+          docker compose pull --policy missing postgres redis
       - name: Build isolated sandbox, start workers and migrate an empty database
         run: make start-local
       - name: Exercise Python and Node tasks through local review and patch replay
