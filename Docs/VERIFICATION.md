@@ -4,7 +4,7 @@
 
 **Scope.** This records reproducible engineering checks, real public read-only observations and synthetic cases. It does not establish production readiness, a speedup on other hardware or a reason every team would switch. There were no end-user interviews, external posts, payments, installations on live accounts or remote Git writes.
 
-The source Compose workflow and the release Compose definition both completed the six local workflows. The latter used local image overrides with pulls disabled. It did not fetch or publish a release from GHCR. The six workflows took 15.0 seconds in one fresh source installation and 13.3 seconds in the distribution test, excluding build, startup, migration, MCP and provider tests. These are local observations.
+The source Compose workflow and the release Compose definition both completed the six local workflows. The latter used local image overrides with pulls disabled. It did not fetch or publish a release from GHCR. The six workflows took 14.0 seconds in one fresh source installation and 12.9 seconds in the distribution test, excluding build, startup, migration, MCP and provider tests. These are local observations.
 
 ## Before changing the product
 
@@ -31,7 +31,7 @@ The benchmark must precede the task creation tests. It refuses a populated repos
 | --- | --- |
 | Installation | The source build served the production web bundle. Readiness checked database, schema, Redis, sandbox, worker, repository storage and artifact storage. Stopping a worker produced HTTP 503. Recovery restored 200. A disconnected web server still returned its branded HTTP 200 page, so startup now checks the rendered workspace state and test cases cover sign-in configuration. |
 | Database | Clean migration and round trip passed through `0017_source_checks`. An earlier local workspace retained its tasks after upgrade. |
-| API | Ruff and 773 tests passed in the Docker test environment. A prior command failed 31 tests when local host settings leaked into test requests. The current target mounts selected source and test inputs without a network or live Compose settings. |
+| API | Ruff and 776 tests passed in the Docker test environment. The same 776 passed using the CI job’s declared variables in a second local container. Isolated package imports also passed. A prior command failed 31 tests when local host settings leaked into test requests. The current target mounts selected source and test inputs without a network or live Compose settings. |
 | Web | 80 logic tests and nine DOM tests passed, plus TypeScript and a production build. |
 | Connector | Six protocol tests passed. In isolated home directories Codex CLI 0.145.0 and Claude Code 2.1.90 discovered `task_status` and `check_results` without sending a prompt. Two real local stdio flows used the MCP SDK with a disposable workspace. Cursor and VS Code were checked at the configuration level. |
 | Dependencies | Local Python resolution for Linux x86-64 and Python 3.12, including the evaluation package, used `cryptography` 51.0.1. The resolved audit returned no known findings. Both npm lockfiles passed full audits. Local Semgrep with `p/default`, `ui_truth_guard`, release hygiene and deployment validation passed on a clean export. The scanner reported a warning for missing CodeQL evidence. Local scanner results are point-in-time evidence. A fresh release still needs the configured release checks. |
@@ -57,6 +57,32 @@ docker compose -f docker-compose.yml -f tests/agent_flow/compose.yml up -d --no-
 python3 scripts/agent_smoke.py --api "$(docker compose port api 8000)"
 docker compose up -d --no-deps --wait api worker
 ```
+
+### RepoPilot reviewed its own startup fix
+
+On this branch `b195149» counted the readiness entries it received. A response from an older API could omit the worker entirely and still pass. `0281bf0» checks that each required entry exists. The new test supplies a response with the worker missing and expects startup to refuse it.
+
+| Executed in the offline runner | Result |
+| --- | --- |
+| Startup helper at `b195149» and its existing tests | 2 passed |
+| Same helper with only the test changes from `0281bf0» | 1 failed, 2 passed. The expected error was never raised. |
+| Corrected helper and tests from `0281bf0» | 3 passed |
+
+![The three recorded outcomes, both commits and the scope warning](assets/readme/readiness.jpg)
+
+To reproduce from a checkout with those two commits, first preview the selection.
+
+```sh
+python3 scripts/repopilot.py . --base b195149 --head 0281bf0 \
+  --include scripts/workspace_smoke.py \
+  --include scripts/__init__.py \
+  --include apps/api/tests/test_workspace_startup.py \
+  --check pytest --title "Reject a ready response without a worker check"
+```
+
+Check the preview and add `--send» to import into a trusted local installation. Approve, run and compare the original, then the original with the changed test. This selection used three source files, two of them changed. Two package files and seven other changed paths were outside this review. For this helper the isolated test needs only the Python standard library and the runner’s pytest. The run does not cover the whole commit. The full test suite and live local deployment checks are separate. With both files reviewed, the Git preview reported that the committed checkout already matched the patch.
+
+**Deployment behavior.** The old deployment check used fixed ports. On an alternate port pair it reported two connection failures against unrelated addresses. The revised command passed on both selected installations. Pairing one installation's API with the other one's web app correctly failed. `make dev» picked up real API and web edits and their reversals. Test-file edits no longer reloaded the API after the development mounts were narrowed.
 
 ### Browser and public data
 

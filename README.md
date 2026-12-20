@@ -9,6 +9,8 @@
 
 *A local example charged $5 when shipping should be free. A local MCP client proposed a one-line fix. The same four tests ran on both versions. FEE-50 is an example Linear reference.*
 
+[See RepoPilot catch a missed worker check in its own startup code.](Docs/VERIFICATION.md#repopilot-reviewed-its-own-startup-fix)
+
 ## Start locally
 
 From this checkout with Docker Compose v2, Git, Make and Python 3.10+ installed, run
