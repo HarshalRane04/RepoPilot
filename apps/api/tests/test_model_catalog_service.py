@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from threading import get_ident
 
 from app.services import model_catalog
 from app.services.model_catalog import _is_free_openrouter_model
@@ -141,7 +142,7 @@ def test_model_discovery_is_concurrent_across_providers_and_scoped_to_the_creden
         failed = await lookup(provider_id="openai", api_key="reject")
         assert not failed[0] and "echo" not in failed[2]
         assert "reject" not in repr(model_catalog._dynamic_model_cache)
-        monkeypatch.setattr(model_catalog, "_CACHE_SCOPE_KEY", b"replacement" * 3)
+        monkeypatch.setattr(model_catalog, "_CACHE_SALT", b"replacement salt")
         fresh = await lookup(provider_id="openai", api_key="one")
         assert fresh[0] != first[0] and len(requested) == 5
 
@@ -150,6 +151,32 @@ def test_model_discovery_is_concurrent_across_providers_and_scoped_to_the_creden
         asyncio.run(run())
     finally:
         model_catalog._dynamic_model_cache.clear()
+
+
+def test_private_catalog_scope_runs_off_the_event_loop_and_skips_anonymous_requests(monkeypatch):
+    main_thread = get_ident()
+    workers = []
+    derive = model_catalog._credential_scope
+
+    def scoped(value):
+        workers.append(get_ident())
+        return derive(value)
+
+    async def fetch(**kwargs):
+        return [{"id": "private" if kwargs["api_key"] else "public"}]
+
+    async def run():
+        lookup = model_catalog.get_dynamic_models_for_provider
+        private = await lookup(provider_id="openai", api_key="test-account")
+        public = await lookup(provider_id="openai")
+        assert private[0] == [{"id": "private"}] and public[0] == [{"id": "public"}]
+        assert "test-account" not in repr(model_catalog._dynamic_model_cache)
+
+    monkeypatch.setattr(model_catalog, "_dynamic_model_cache", {})
+    monkeypatch.setattr(model_catalog, "_credential_scope", scoped)
+    monkeypatch.setattr(model_catalog, "fetch_provider_models", fetch)
+    asyncio.run(run())
+    assert len(workers) == 1 and workers[0] != main_thread
 
 
 def test_provider_model_list_urls_and_gemini_generation_capabilities():

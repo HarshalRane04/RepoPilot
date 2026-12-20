@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -11,6 +11,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from repopilot_llm_client import (
     MODEL_PROVIDERS,
     ModelOption,
@@ -27,9 +28,16 @@ OPENROUTER_PROVIDER_ID = "openrouter"
 DYNAMIC_MODEL_CACHE_TTL_SECONDS = 300
 
 # Credential tags are meaningful only inside this process and its in-memory cache.
-_CACHE_SCOPE_KEY = secrets.token_bytes(32)
+_CACHE_SALT = secrets.token_bytes(16)
+# Bound concurrent credential derivations and keep them off the API event loop.
+_scope_workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="model-scope")
 _provider_locks = {provider.id: asyncio.Lock() for provider in MODEL_PROVIDERS}
 _dynamic_model_cache: dict[tuple[str, str, str], dict[str, object]] = {}
+
+
+def _credential_scope(api_key: str) -> str:
+    kdf = Argon2id(salt=_CACHE_SALT, length=32, iterations=2, lanes=1, memory_cost=19 * 1024)
+    return kdf.derive(api_key.encode()).hex()
 
 
 async def provider_catalog_runtime(
@@ -128,7 +136,9 @@ async def get_dynamic_models_for_provider(
         return [], None, f"{exc.__class__.__name__}: {exc}"
     # Model visibility can change with the account. Never use another key's
     # discovery results, or retain the API key itself as cache metadata.
-    scope = hmac.digest(_CACHE_SCOPE_KEY, api_key.encode(), "sha256").hex() if api_key else ""
+    scope = ""
+    if api_key:
+        scope = await asyncio.get_running_loop().run_in_executor(_scope_workers, _credential_scope, api_key)
     cache_key = (provider.id, scope, resolved_base_url)
     now = monotonic()
     cached = _dynamic_model_cache.get(cache_key)
