@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from collections import defaultdict, deque
@@ -20,6 +21,10 @@ from app.services.auth import CurrentUser, get_current_user
 
 SECRET_KEY_PATTERN = re.compile(r"(?i)(api[_-]?key|authorization|client[_-]?secret|password|private[_-]?key|secret|session[_-]?secret|token)")
 SECRET_VALUE_PATTERNS = (
+    re.compile(r"(?:glpat-|sntry[a-z]_|ATAT)[A-Za-z0-9_.=+/\-]{8,}", re.IGNORECASE),
+    re.compile(r"lin_api_[A-Za-z0-9_-]{8,}", re.IGNORECASE),
+    re.compile(r"xox[baprs]-[A-Za-z0-9._-]{8,}", re.IGNORECASE),
+    re.compile(r"xoxe(?:\.xox[bp]|-\d)?-[A-Za-z0-9._-]{8,}", re.IGNORECASE),
     re.compile(r"ghp_[A-Za-z0-9_]{20,}", re.IGNORECASE),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}", re.IGNORECASE),
     re.compile(r"AKIA[0-9A-Z]{16}"),
@@ -41,6 +46,13 @@ def free_form_text_metadata(value: str) -> dict[str, object]:
         "sha256": hashlib.sha256(stripped.encode("utf-8")).hexdigest() if stripped else None,
         "length": len(stripped),
     }
+
+
+def clean_remote_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u202a-\u202e\u2066-\u2069]", "", value)
+    return redact_text(value.strip())
 
 
 def redact_text(value: str) -> str:
@@ -135,7 +147,7 @@ class InMemoryRateLimiter:
         while events and now - events[0] > window_seconds:
             events.popleft()
         if len(events) >= limit:
-            retry_after = max(1, int(window_seconds - (now - events[0]))) if events else window_seconds
+            retry_after = max(1, math.ceil(window_seconds - (now - events[0]))) if events else window_seconds
             return False, retry_after
         events.append(now)
         return True, 0

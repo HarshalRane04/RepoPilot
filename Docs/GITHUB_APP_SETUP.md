@@ -1,35 +1,27 @@
 # GitHub App Setup
 
-This guide configures RepoPilot AI as a local development GitHub App for the current Phases 2-13 workflow.
+Use a GitHub App for installed repository access, signed events and optional draft publication. **Public PR review** and the [local workflow](QUICKSTART.md) do not require one. OAuth signs a person in and discovers repositories. The installation has a separate identity and permissions.
 
 ## Create The App
 
 1. Open GitHub Developer Settings and create a new GitHub App.
-2. Set the webhook URL to your public tunnel URL plus `/webhooks/github`.
-   - Local example with a tunnel: `https://<your-tunnel>/webhooks/github`
+2. Forward **only** `POST /webhooks/github` from a public HTTPS endpoint to the webhook route. Never expose a development header-authenticated API.
 3. Set the webhook secret to the same value as `GITHUB_WEBHOOK_SECRET`.
 4. Generate and download a private key for GitHub App token signing.
 5. Create an OAuth App or configure the GitHub App's user authorization callback for dashboard login.
 
 ## Minimum Local Permissions
 
-Repository permissions:
+Start with a selected disposable repository. Follow [GitHub’s app permissions guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app) and enable only operations you intend to exercise.
 
-- Issues: read/write, for receiving issue events and later adding labels/comments.
-- Metadata: read, required by GitHub Apps.
-- Pull requests: read, used for PR views and future write-backed draft PR creation.
-- Contents: read, reserved for later indexing.
-- Checks: read, reserved for later CI status ingestion.
-- Actions: read, for workflow run and log ingestion.
+| Operation | Repository access |
+| --- | --- |
+| Read repository identity, issues and code | Metadata, Issues and Contents read access |
+| Inspect pull requests and CI | Pull requests, Checks and Commit statuses read access. Add Actions read access for workflow data when needed. |
+| Create a branch, commit and draft PR | Contents and Pull requests write access on the selected target |
+| Post an issue comment | Issue write access on the selected target |
 
-Subscribe to events:
-
-- Issues
-- Issue comments
-- Pull request
-- Workflow run
-
-`issues`, RepoPilot `issue_comment` commands, and PR-linked `workflow_run` events are actively normalized. Other event types are safe to receive because unsupported events are stored and marked ignored by the worker.
+Select the events the installation should receive. The issue flow accepts issues and issue comments. For CI include workflow runs, check runs and check suites as applicable. A received event can be ignored if it does not identify an eligible repository, command, pull request or trusted revision.
 
 ## Local Environment And Runtime Secrets
 
@@ -43,19 +35,7 @@ make configure-runtime-secrets
 
 The dashboard Settings screen writes to the same store. Use GitHub Actions repository secrets only for GitHub-hosted workflows that need provider keys, such as provider eval workflows.
 
-Set only local placeholders and non-secret toggles in `.env` if you are not using the defaults. The following values are local-only placeholders and must not be used for live smoke tests or production-like deployments:
-
-```bash
-GITHUB_WEBHOOK_SECRET=change-me-local-dev
-GITHUB_OAUTH_CALLBACK_URL=http://localhost:8000/auth/github/callback
-WEB_APP_URL=http://localhost:3001
-SESSION_SECRET_KEY=change-me-session-secret
-MODEL_PROVIDER=mock
-MODEL_NAME=mock-planner
-MODEL_API_KEY=
-GITHUB_WRITES_ENABLED=false
-ENABLE_QUEUE_DISPATCH=true
-```
+Leave the generated signing secrets in place for development. For a local OAuth client at the default ports, use `http://localhost:8000/auth/github/callback` as the registered callback and `http://localhost:3001` as the web application. Check the actual mapped ports. Keep `GITHUB_WRITES_ENABLED=false` while verifying read access. Use a trusted private instance for credential entry.
 
 Save these values through Settings or `make configure-runtime-secrets` before live smoke tests:
 
@@ -70,11 +50,7 @@ Save these values through Settings or `make configure-runtime-secrets` before li
 - `MODEL_NAME`
 - `MODEL_API_KEY`
 
-Check readiness:
-
-```bash
-curl http://localhost:8000/settings/readiness
-```
+Open the status control in RepoPilot and inspect the authenticated `GET /settings/readiness` response for more detail. Do not paste secret values, state cookies or installation tokens into support logs.
 
 The readiness response now reports `github_mode`:
 
@@ -87,39 +63,32 @@ The readiness response now reports `github_mode`:
 
 Keep `GITHUB_WRITES_ENABLED=false` until `github_mode=read_only_verified` and you have tested the app on a disposable demo repository. Do not claim production write readiness until the branch/commit/draft-PR smoke test has succeeded.
 
-Run the full stack:
+## Review a checkout on an indexed repository
 
-```bash
-docker-compose up --build
-docker-compose exec api alembic upgrade head
+Use this when the destination is a connected GitHub project and the change already exists in a developer’s checkout. A local snapshot has no GitHub write destination. Select a trusted repository and read the diff before executing any command.
+
+1. In the local owner workspace, configure the App and installation in **Settings → GitHub**. Open **Repositories → Add from GitHub**. Select an available repository and choose **Connect**. Review the selected repository’s visibility and default branch.
+2. Choose **Fetch & index**. Compare the indexed commit with `git rev-parse HEAD` for a working tree or staged review. For a committed range, compare the base revision instead.
+3. Choose **Review checkout**. Use the repository ID and ports shown in the app. The example below assumes the default ports and a new, untracked Python test.
+
+```sh
+python3 scripts/repopilot.py /path/to/checkout --against REPOSITORY_UUID \
+  --review --with-untracked tests/test_regression.py --changed-tests
 ```
 
-After the stack is running, open `http://localhost:3001`, choose **Connect with GitHub**, and authorize the OAuth app. RepoPilot validates the signed state cookie, exchanges the OAuth code, reads `/user`, `/user/emails`, and `/user/repos`, then stores the discovered repositories in the local `installations` and `repositories` tables.
+Inspect the preview before repeating it with `--send`. The helper submits the reviewed file contents, hashes for originals and proposal metadata. The server verifies the installation, source acquisition record, revision and original file hashes against its own checkout. The response opens a waiting plan. Submission does not run a test, create a branch or push code.
 
-The API verifies GitHub signatures before storing events. The worker consumes event IDs from Redis/Celery and creates installation, repository, issue, agent run, agent step, and audit records.
+Use `--changed-tests` for a Python-only patch when the new or modified tests should run from the repository root. RepoPilot derives literal paths for `python -m pytest` from the selected files. Omit the flag to use a project check. Passing focused tests leaves other coverage unknown. Use `--staged` or `--base REF --head REF` instead of `--review` for staged or committed changes. `--worktree` and `--git-link` belong to local snapshots.
 
-## Expected Flow
+After a separately confirmed publication, open **Checks → Refresh GitHub checks**. The App reads the published head and checks that the PR still points at it. Missing status permissions can leave the check-run list visible with a warning. Inspect partial results on GitHub. A changed head, missing results or an incomplete read cannot establish success. See [the public draft exercise](FIELD_TESTS.md#one-public-draft).
 
-1. A signed-in dashboard user chooses **Connect with GitHub**.
-2. `GET /auth/github/login` sets a signed state cookie and returns the GitHub authorization URL.
-3. GitHub redirects to `GET /auth/github/callback`, where RepoPilot validates state, exchanges the code, creates a session cookie, and imports the user's repositories.
-4. GitHub sends an `issues` event.
-5. `POST /webhooks/github` verifies `X-Hub-Signature-256`.
-6. The API dedupes `X-GitHub-Delivery` and stores the raw event.
-7. The API enqueues `repopilot.github.process_event` through Redis/Celery.
-8. The worker normalizes the payload and upserts installation, repository, and issue records.
-9. The deterministic triage service sets issue type, complexity, risk score, status, and acceptance criteria.
-10. A local repository path is indexed through `/repos/{repo_id}/index`.
-11. `/issues/{issue_id}/plan` retrieves cited context, creates a plan, and records the policy decision.
-12. `/plans/{plan_id}/approve` records human approval.
-13. `/repopilot approve`, `/repopilot reject`, `/repopilot revise`, and `/repopilot stop` issue comments are normalized and audited as GitHub commands. Sender permission checks use GitHub collaborator permissions when installation credentials are configured.
-14. Approved runs can execute allowlisted validation commands through `/runs/{run_id}/sandbox`.
-15. `/runs/{run_id}/implement` applies model-proposed, executor-mediated workspace tool calls in an isolated workspace.
-16. `/runs/{run_id}/security-scan` gates generated evidence before PR creation.
-17. `/runs/{run_id}/open-draft-pr` creates a local draft PR record by default, or a real branch/commit/draft PR when write mode and evidence gates pass.
-18. `/prs/{pr_id}/ci` and PR-linked `workflow_run` events ingest CI conclusions and promote clean runs to review.
-19. The dashboard reads `/webhooks/events`, `/repos`, `/metrics/overview`, `/settings/readiness`, and `/auth/session`.
+## Verify each path separately
 
-## Safety Boundary
+1. **Start locally.** Use `make start-local` and open **Settings → GitHub**. After OAuth setup choose **Sign in with GitHub**. The callback validates the state, exchanges the code and creates a session. Check discovered repositories. An OAuth discovery entry alone cannot acquire the installed source.
+2. **Read a PR.** In **Reviews → Open GitHub PR**, open a public PR or one the configured installation can read. The snapshot is bound to a revision. Its personal notes and viewed files do not publish reviews or change the branch. Check incomplete patches on GitHub.
+3. **Exercise intake.** A [signed delivery](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) is verified, deduplicated by delivery ID and stored as a minimized envelope with a hash. A worker processes supported events. Inspect the task and its activity. Supplying an issue URL to the composer is a separate, manual intake path.
+4. **Prepare a change.** Acquire an allowed installation's source through **Repositories**. Inspect the pinned revision, context, plan and command. Human approval and dispatch are separate API steps. Review the worker's captured diff, patch-bound checks and scan.
+5. **Publish only when explicitly authorized.** On the authorized disposable target, verify the approved patch, file reviews, current base and destination. Live publication requires configured writes and a separate request to `POST /runs/{run_id}/open-draft-pr` with `confirmed_patch_hash`. Imported local work remains local. Do not treat a draft record or local check as evidence of a GitHub write or external CI.
+6. **Recheck the published head.** Look for trusted CI evidence matching that revision. A manually pasted log can help explain a failure but cannot mark a remote check successful. Inspect the remote PR before reporting any write succeeded.
 
-Local mode creates branch and draft PR records only. Real GitHub branch, commit, comment, and draft PR writes are implemented but remain gated by `GITHUB_WRITES_ENABLED=true`, verified installation credentials, approved plan hash, validated diff hash, security gates, and permission checks.
+See the [release checklist](RELEASE_CHECKLIST.md) and [verification record](VERIFICATION.md) for live proof still outstanding.

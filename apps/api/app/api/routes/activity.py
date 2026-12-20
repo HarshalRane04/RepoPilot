@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
 from repopilot_contracts import ActivityEvent, ActivitySummaryResponse, AuditLogPage
-from sqlalchemy import func, select
+from sqlalchemy import Numeric, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -71,10 +72,29 @@ async def list_audit_logs(
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     db: AsyncSession = Depends(get_db),
+    q: Annotated[str, Query(max_length=120)] = "",
+    risk: Literal["all", "low", "medium", "high", "unknown"] = "all",
 ) -> dict[str, object]:
-    total = int(await db.scalar(select(func.count()).select_from(AuditLog)) or 0)
+    statement = select(AuditLog)
+    if term := q.strip():
+        statement = statement.where(or_(
+            AuditLog.action.icontains(term, autoescape=True),
+            AuditLog.actor_id.icontains(term, autoescape=True),
+            AuditLog.entity_type.icontains(term, autoescape=True),
+            AuditLog.entity_id.istartswith(term, autoescape=True),
+        ))
+    if risk != "all":
+        value = AuditLog.metadata_json["risk_score"]
+        score = case((func.jsonb_typeof(value) == "number", cast(value.as_string(), Numeric)))
+        statement = statement.where({
+            "low": (score >= 0) & (score < 30),
+            "medium": (score >= 30) & (score < 70),
+            "high": score.between(70, 100),
+            "unknown": or_(score.is_(None), ~score.between(0, 100)),
+        }[risk])
+    total = int(await db.scalar(select(func.count()).select_from(statement.subquery())) or 0)
     result = await db.execute(
-        select(AuditLog).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).offset(offset).limit(limit)
+        statement.order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).offset(offset).limit(limit)
     )
     audits = result.scalars().all()
     return _audit_log_page(audits, total=total, limit=limit, offset=offset)
@@ -231,7 +251,7 @@ async def _pr_activity(db: AsyncSession) -> list[dict[str, object]]:
     return [
         _activity(
             source="pull_request",
-            action=f"PR #{pr.pr_number}",
+            action=f"Local patch {abs(pr.pr_number)}" if pr.url.startswith("local://") else f"PR #{pr.pr_number}",
             status=pr.status,
             created_at=pr.created_at,
             entity_type="pull_request",

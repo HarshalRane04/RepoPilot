@@ -1,7 +1,10 @@
 from datetime import UTC, datetime
+from uuid import uuid4
+
+from sqlalchemy import create_engine
 
 from app.api.routes.installations import _canonicalize_installation_responses
-from app.api.routes.repos import _canonicalize_repository_responses
+from app.api.routes.repos import _canonicalize_repository_responses, _issue_counts
 
 
 def test_repository_identity_prefers_writable_alias_and_preserves_latest_index_evidence() -> None:
@@ -32,13 +35,7 @@ def test_repository_identity_prefers_writable_alias_and_preserves_latest_index_e
         "index_status": None,
     }
 
-    result = _canonicalize_repository_responses(
-        [oauth, github_app],
-        issue_numbers_by_repository={
-            "repo-oauth": {1, 2},
-            "repo-app": {1, 2},
-        },
-    )
+    result = _canonicalize_repository_responses([oauth, github_app])
 
     assert len(result) == 1
     repository = result[0]
@@ -48,9 +45,21 @@ def test_repository_identity_prefers_writable_alias_and_preserves_latest_index_e
     assert repository["alias_ids"] == ["repo-app", "repo-oauth"]
     assert repository["installation_ids"] == ["installation-app", "installation-oauth"]
     assert repository["source_modes"] == ["github_app", "oauth_discovery"]
-    assert repository["issue_count"] == 2
     assert repository["last_indexed_sha"] == "abc123"
     assert repository["indexed_at"] == datetime(2026, 7, 13, 8, 0, tzinfo=UTC)
+
+
+def test_shared_issue_counts_merge_upstream_numbers_but_keep_distinct_local_tasks():
+    first, second, other = uuid4(), uuid4(), uuid4()
+    aliases = {"id": str(first), "alias_ids": [str(first), str(second)]}
+    separate = {"id": str(other), "alias_ids": [str(other)]}
+    with create_engine("sqlite://").begin() as db:
+        db.exec_driver_sql("CREATE TABLE issues (repository_id TEXT, number INTEGER)")
+        db.exec_driver_sql("INSERT INTO issues VALUES (?, ?)", [
+            (repo.hex, number) for repo in [first, second, other] for number in [1, 2, -1]
+        ])
+        assert dict(db.execute(_issue_counts([aliases, separate])).all()) == {first: 4, other: 3}
+        assert dict(db.execute(_issue_counts([separate])).all()) == {other: 3}
 
 
 def test_repository_identity_keeps_distinct_github_repositories_separate() -> None:

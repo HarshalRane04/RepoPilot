@@ -12,8 +12,8 @@ export type RepositoryResponse = {
   alias_ids?: string[];
   installation_id?: string;
   installation_ids?: string[];
-  source_mode?: "github_app" | "oauth_discovery";
-  source_modes?: Array<"github_app" | "oauth_discovery">;
+  source_mode?: "github_app" | "oauth_discovery" | "local";
+  source_modes?: Array<"github_app" | "oauth_discovery" | "local">;
   acquirable?: boolean;
   owner: string;
   name: string;
@@ -34,6 +34,13 @@ export type RepositoryResponse = {
   embedding_model?: string | null;
   embedding_dimensions?: number | null;
   index_stale?: boolean;
+  snapshot?: boolean;
+  is_sample?: boolean;
+  base_sha?: string | null;
+  worktree_count?: number;
+  git_links?: Record<string, string>;
+  omitted_config_count?: number;
+  indexed_repository_id?: string | null;
 };
 
 export type ActivityItem = {
@@ -84,6 +91,7 @@ export type RunSummary = {
   total_tokens: number;
   total_cost: number;
   cost_currency?: "USD";
+  cost_reported?: boolean | null;
   started_at: string;
   completed_at: string | null;
   latest_step: string | null;
@@ -162,8 +170,8 @@ export type InstallationResponse = {
   account_name: string;
   repository_count: number;
   created_at: string;
-  source_mode?: "github_app" | "oauth_discovery";
-  source_modes?: Array<"github_app" | "oauth_discovery">;
+  source_mode?: "github_app" | "oauth_discovery" | "local";
+  source_modes?: Array<"github_app" | "oauth_discovery" | "local">;
 };
 
 export type IssueResponse = {
@@ -172,6 +180,14 @@ export type IssueResponse = {
   number: number;
   title: string;
   body_text?: string | null;
+  reference_url?: string | null;
+  triage?: {
+    acceptance_criteria?: string[];
+    missing_information?: string[];
+    recommended_action?: string;
+    suggested_comment?: string;
+    evidence?: { reasoning_summary?: string };
+  } | null;
   issue_type: string | null;
   complexity: string | null;
   risk_score: number;
@@ -196,20 +212,39 @@ export type IssueResponse = {
   };
 };
 
+export type CheckFinding = {
+  outcome: "both" | "head" | "unreproduced" | "inconclusive";
+  snapshot: string;
+  run: string;
+  notes: string;
+  reviewer: string;
+  recorded_at: string;
+};
+
 export type ImplementationPlanPayload = {
+  check_finding?: CheckFinding;
+  submitted_via?: "mcp";
+  coding_client?: "codex" | "claude";
+  agent_repair?: { run: string; digest: string };
   summary?: string | null;
   files_to_inspect?: string[];
   files_to_modify?: string[];
   tests_to_add?: string[];
   commands_to_run?: string[];
+  working_directory?: string;
   intended_changes?: string[];
   validation_strategy?: string[];
   assumptions?: string[];
   context_citations?: string[];
   risk_notes?: string[];
   rollback_plan?: string | null;
-  policy_decision?: unknown;
-  approval_policy_decision?: unknown;
+  context?: SourceContext;
+  source?: SourcePin;
+  proposal?: ImportScope & { revised_from?: ImportScope; kind?: "supplied" | "exact" | "connected"; run_id?: string; patch_hash: string; changed_files: ChangedFile[] };
+  execution_blocker?: string;
+  execution_model?: { provider: string; model: string };
+  policy_decision?: PolicyDecision;
+  approval_policy_decision?: PolicyDecision;
   requires_human_approval?: boolean;
   plan_hash?: string | null;
   approved_plan_hash?: string | null;
@@ -221,9 +256,11 @@ export type PromptSubmitPayload = {
   title: string;
   prompt: string;
   auto_plan: boolean;
+  request_id?: string;
 };
 
 export type PromptSubmitResponse = {
+  plan_error?: string | null;
   status: string;
   issue: {
     id: string;
@@ -298,6 +335,7 @@ export type PullRequestSummary = {
     failed: number;
     pending: number;
     incomplete: number;
+    reason?: string | null;
   };
   security_findings: Array<{
     tool: string;
@@ -366,6 +404,8 @@ export type PolicyResponse = {
   allowed_commands: string[];
   blocked_command_fragments: string[];
   max_cost_per_run: number;
+  max_tokens_per_run: number;
+  max_llm_calls_per_run: number;
   cost_currency: "USD";
 };
 
@@ -457,136 +497,265 @@ export type ModelProviderVerificationResponse = {
   latency_ms: number;
 };
 
-export type OperatorData = {
-  session: SessionResponse | null;
-  repositories: RepositoryResponse[];
-  installations: InstallationResponse[];
-  issues: IssueResponse[];
-  pullRequests: PullRequestSummary[];
-  securityFindings: SecurityFindingResponse[];
-  activities: ActivityItem[];
-  auditLogPage: AuditLogPage | null;
-  activitySummary: ActivitySummaryResponse | null;
-  runs: RunSummary[];
-  evalReports: EvalReport[];
-  readiness: ReadinessResponse | null;
-  policy: PolicyResponse | null;
-  githubOAuthConfig: GitHubOAuthConfigStatus | null;
-  githubAppConfig: GitHubAppConfigStatus | null;
-  modelCatalog: ModelCatalogResponse | null;
-  modelConfig: ModelProviderConfigStatus | null;
+export type SourcePin = { commit_sha: string; repository_id: string; content_fingerprint: string };
+export type SourceContext = {
+  repository_id: string;
+  query: string;
+  citations: string[];
+  chunks: Array<{
+    text: string;
+    start_line: number;
+    end_line: number;
+    file_path: string;
+    selection_reason?: string;
+    freshness?: { stale: boolean; commit_sha: string };
+  }>;
 };
-
-export const INITIAL_DASHBOARD_REQUEST_PATHS = {
-  session: "/auth/session",
-  repositories: "/repos",
-  installations: "/installations",
-  issues: "/issues?limit=300",
-  pullRequests: "/prs?limit=200",
-  securityFindings: "/security/findings?limit=300",
-  activities: "/activity?limit=20",
-  activitySummary: "/activity/summary",
-  runs: "/runs?limit=80",
-  evalReports: "/evals/reports",
-  readiness: "/settings/readiness",
-  policy: "/settings/policy",
-  githubOAuthConfig: "/settings/github/oauth",
-  githubAppConfig: "/settings/github/app",
-  modelConfig: "/settings/models/config"
-} as const;
-
-export async function getDashboardData(cookieHeader?: string): Promise<OperatorData> {
-  const [
-    session,
-    repositories,
-    installations,
-    issues,
-    pullRequests,
-    securityFindings,
-    activities,
-    activitySummary,
-    runs,
-    evals,
-    readiness,
-    policy,
-    githubOAuthConfig,
-    githubAppConfig,
-    modelConfig
-  ] = await Promise.all([
-    safeFetch<SessionResponse>(INITIAL_DASHBOARD_REQUEST_PATHS.session, cookieHeader),
-    safeFetch<RepositoryResponse[]>(INITIAL_DASHBOARD_REQUEST_PATHS.repositories, cookieHeader),
-    safeFetch<InstallationResponse[]>(INITIAL_DASHBOARD_REQUEST_PATHS.installations, cookieHeader),
-    safeFetch<IssueResponse[]>(INITIAL_DASHBOARD_REQUEST_PATHS.issues, cookieHeader),
-    safeFetch<PullRequestSummary[]>(INITIAL_DASHBOARD_REQUEST_PATHS.pullRequests, cookieHeader),
-    safeFetch<SecurityFindingResponse[]>(INITIAL_DASHBOARD_REQUEST_PATHS.securityFindings, cookieHeader),
-    safeFetch<ActivityItem[]>(INITIAL_DASHBOARD_REQUEST_PATHS.activities, cookieHeader),
-    safeFetch<ActivitySummaryResponse>(INITIAL_DASHBOARD_REQUEST_PATHS.activitySummary, cookieHeader),
-    safeFetch<RunSummary[]>(INITIAL_DASHBOARD_REQUEST_PATHS.runs, cookieHeader),
-    safeFetch<{ reports: EvalReport[] }>(INITIAL_DASHBOARD_REQUEST_PATHS.evalReports, cookieHeader),
-    safeFetch<ReadinessResponse>(INITIAL_DASHBOARD_REQUEST_PATHS.readiness, cookieHeader),
-    safeFetch<PolicyResponse>(INITIAL_DASHBOARD_REQUEST_PATHS.policy, cookieHeader),
-    safeFetch<GitHubOAuthConfigStatus>(INITIAL_DASHBOARD_REQUEST_PATHS.githubOAuthConfig, cookieHeader),
-    safeFetch<GitHubAppConfigStatus>(INITIAL_DASHBOARD_REQUEST_PATHS.githubAppConfig, cookieHeader),
-    safeFetch<ModelProviderConfigStatus>(INITIAL_DASHBOARD_REQUEST_PATHS.modelConfig, cookieHeader)
-  ]);
-
-  return {
-    session,
-    repositories: repositories ?? [],
-    installations: installations ?? [],
-    issues: issues ?? [],
-    pullRequests: pullRequests ?? [],
-    securityFindings: securityFindings ?? [],
-    activities: activities ?? [],
-    auditLogPage: null,
-    activitySummary,
-    runs: runs ?? [],
-    evalReports: evals?.reports ?? [],
-    readiness,
-    policy,
-    githubOAuthConfig,
-    githubAppConfig,
-    modelCatalog: null,
-    modelConfig
+export type PolicyDecision = {
+  decision: string;
+  reason: string;
+  blocked_patterns?: string[];
+  required_approvals?: string[];
+};
+export type TaskStatus = "approval" | "ready" | "needs_info" | "needs_plan" | "running" | "queued" | "blocked"
+  | "needs_edits" | "investigating" | "investigated" | "local_review" | "ready_for_review" | "publish" | "ci" | "reviewed" | "cancelled" | "rejected" | "closed";
+export type QueueView = "all" | "attention" | "active" | "review" | "waiting" | "done" | "blocked";
+export type Task = {
+  id: string;
+  reference_url?: string | null;
+  number: number;
+  title: string;
+  repository_id: string;
+  issue_type: string | null;
+  risk_score: number;
+  created_at: string;
+  updated_at: string;
+  status: TaskStatus;
+  plan_id: string | null;
+  approval_status: string | null;
+  version: number | null;
+  run_id: string | null;
+  state: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  total_tokens: number | null;
+  total_cost: number | null;
+  model_used: string | null;
+  latest_step: string | null;
+  latest_step_status: string | null;
+  source_ref?: string | null;
+  edit_origin?: "mcp" | "revision" | "staged" | "worktree" | "branch" | "exact" | "supplied" | null;
+  current_command?: string;
+  blocker?: string;
+  failure_stage?: "edits" | "checks" | "ci";
+  dispatch: string | null;
+  dispatched_at: string | null;
+  queued_at?: string;
+  stages?: string[];
+  pr_id: string | null;
+  pr_number: number | null;
+  ci_status: string | null;
+  local: boolean | null;
+};
+export type Queue = {
+  items: Task[];
+  counts: Record<QueueView, number>;
+  limit: number;
+  offset: number;
+  total: number;
+};
+export type TaskDetail = {
+  task: Task;
+  issue: IssueResponse;
+  history: Array<{
+    id: string;
+    captured_hash?: string | null;
+    coding_client?: "codex" | "claude" | null;
+    revised?: boolean;
+    plan_id: string | null;
+    version: number | null;
+    state: string;
+    started_at: string;
+    completed_at: string | null;
+  }>;
+};
+export type RunEvent = {
+  id: string;
+  name: string;
+  status: string;
+  created_at: string;
+  latency_ms: number | null;
+  duration_ms: string | null;
+  reason: string | null;
+  phase: string | null;
+  transition: string | null;
+  file: string | null;
+  command: string | null;
+  outcome: string | null;
+};
+export type RunScope = {
+  kind: "recorded" | "proposed" | "planned";
+  paths: string[];
+  count: number;
+  additions?: number;
+  deletions?: number;
+  directory: string | null;
+  commands: string[];
+  command_count: number;
+  command_source?: "plan" | "result";
+};
+export type Timeline = {
+  scope?: RunScope | null;
+  id: string;
+  issue_id: string | null;
+  plan_id: string | null;
+  state: string;
+  started_at: string;
+  completed_at: string | null;
+  model: string | null;
+  total_tokens: number;
+  total_cost: number;
+  events: RunEvent[];
+  truncated: boolean;
+  models: Array<{
+    id: string;
+    agent_name: string;
+    mode: string;
+    provider: string;
+    model: string;
+    created_at: string;
+    cost: number;
+    cost_reported?: boolean | null;
+    input_tokens?: number | null;
+    output_tokens?: number | null;
+    tokens: number;
+    latency_ms: number;
+  }>;
+};
+export type ChangedFile = {
+  path: string;
+  additions: number;
+  deletions: number;
+  change_type: string;
+};
+export type PackagePreview = {
+  path: string;
+  state: "missing" | "invalid" | "ready";
+  changed: boolean;
+  scripts: Record<string, string | null>;
+};
+export type Patch = {
+  package?: PackagePreview | null;
+  origin: "proposed" | "captured";
+  verified: boolean;
+  patch_hash: string;
+  diff: string;
+  artifact_id: string | null;
+  changed_files: ChangedFile[];
+  warning: string | null;
+};
+export type AttemptComparison = Pick<Patch, "diff" | "changed_files" | "patch_hash"> & {
+  earlier_run_id: string;
+  earlier_hash: string;
+  run_id: string;
+  earlier_validation: string;
+  earlier_scan: string;
+  same_checks: boolean;
+};
+export type ComparisonResult = {
+  scope_hash?: string;
+  source_run_id?: string;
+  working_directory?: string;
+  job_id: string;
+  status: "queued" | "running" | "passed" | "failed" | "blocked" | "interrupted";
+  reason: string | null;
+  snapshot_hash: string;
+  artifact_id: string | null;
+  duration_ms: number | null;
+  completed_at: string | null;
+  test_paths?: string[];
+};
+export type Review = {
+  regression_tests?: string[];
+  run_id: string;
+  state: string;
+  patch: Patch | null;
+  progress: { viewed: string[]; notes: Record<string, string>; completed_at: string | null };
+  pending_commands: string[];
+  scope: string[];
+  source: SourcePin | null;
+  pr: {
+    id: string; number: number; status: string; local: boolean; ci_status: string | null; url: string | null;
+    failure?: string | null;
+    github?: {
+      published_head: string; head: string | null; pr_state: string; checked_at: string;
+      checks: { name: string; source: string; status: string; run_id: string | null }[]; warnings: string[];
+    } | null;
+  } | null;
+  validation: NonNullable<PullRequestSummary["validation_evidence"]>;
+  scan: NonNullable<PullRequestSummary["security_scan"]>;
+  checks: Array<{
+    id: string;
+    status: string;
+    command: string;
+    duration_ms: number | null;
+    current: boolean;
+    comparison?: ComparisonResult | null;
+    regression_tests?: string[];
+    regression?: ComparisonResult | null;
+    summary: string | null;
+    backend: string | null;
+    artifact_id: string | null;
+  }>;
+  findings: Array<{
+    id: string;
+    path: string | null;
+    severity: string;
+    status: string;
+    description: string;
+    tool: string;
+  }>;
+};
+export type Workspace = {
+  user: SessionResponse;
+  repositories: RepositoryResponse[];
+  queue: Queue;
+  open_findings: number;
+  runtime: {
+    environment: string;
+    provider: string;
+    model: string;
+    github_writes: boolean;
+    sandbox: string;
+    local_blocker: string | null;
+    queue_enabled: boolean;
   };
-}
-
-export function publicApiBaseUrl(): string {
-  return process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
-}
-
-async function safeFetch<T>(path: string, cookieHeader?: string): Promise<T | null> {
-  for (const baseUrl of apiBaseUrls()) {
-    try {
-      const response = await fetch(`${baseUrl}${path}`, {
-        cache: "no-store",
-        headers: cookieHeader ? { cookie: cookieHeader } : undefined,
-        next: { revalidate: 0 }
-      });
-
-      if (!response.ok) {
-        continue;
-      }
-
-      return (await response.json()) as T;
-    } catch {
-      continue;
-    }
-  }
-
-  return null;
-}
-
-function apiBaseUrls(): string[] {
-  return Array.from(
-    new Set(
-      [
-        process.env.INTERNAL_API_URL,
-        process.env.NEXT_PUBLIC_API_URL,
-        "http://api:8000",
-        "http://repopilot-api-local:8000",
-        "http://localhost:8000"
-      ].filter((value): value is string => Boolean(value))
-    )
-  );
-}
+};
+export type Health = { status: string; checks: Record<string, string>; timestamp: string };
+export type Bootstrap = { data: Workspace | null; status: number; message?: string };
+export type SourceFile = { path: string; content: string };
+export type ImportScope = {
+  head_sha?: string;
+  excluded_changes?: number;
+  checkout?: "staged" | "worktree";
+  untracked_paths?: string[];
+  omitted_untracked?: number;
+  omitted_manifests?: number;
+};
+export type Project = {
+  name: string;
+  files: SourceFile[];
+  base_sha?: string;
+  worktree_paths?: string[];
+  git_links?: Record<string, string>;
+  omitted_config_count?: number;
+  proposal?: ImportScope & { title: string; command: string; additional_commands?: string[]; files: SourceFile[]; added_paths?: string[] };
+};
+export type SnapshotResult = {
+  repository_id: string;
+  name: string;
+  files: number;
+  issue_id?: string;
+  title?: string;
+  prompt?: string;
+};

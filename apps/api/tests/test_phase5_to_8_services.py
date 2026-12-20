@@ -41,7 +41,7 @@ class FakeApprovalDb:
         self.added: list[object] = []
         self.commits = 0
 
-    async def get(self, model, item_id):
+    async def get(self, model, item_id, **_options):
         if model is Plan and self.plan.id == item_id:
             return self.plan
         if model is Issue and self.issue.id == item_id:
@@ -173,12 +173,12 @@ def test_indexer_embeddings_are_deterministic() -> None:
     assert sum(first) > 0
 
 
-def test_indexer_skips_secret_like_files(tmp_path: Path) -> None:
+def test_indexer_skips_secret_like_files(tmp_path: Path, dummy_pem) -> None:
     (tmp_path / "app.py").write_text("def ok():\n    return True\n", encoding="utf-8")
     (tmp_path / ".secrets").mkdir()
     (tmp_path / ".secrets" / "config.json").write_text('{"token":"secret"}', encoding="utf-8")
     (tmp_path / "secrets.py").write_text("TOKEN = 'secret'\n", encoding="utf-8")
-    (tmp_path / "private.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (tmp_path / "private.pem").write_text(dummy_pem() + "\n", encoding="utf-8")
 
     files = RepositoryIndexer()._iter_indexable_files(tmp_path, max_files=20, max_file_bytes=10000)
 
@@ -534,6 +534,8 @@ def test_plan_approval_stores_stable_hash() -> None:
     plan = Plan(
         id=plan_id,
         issue_id=issue_id,
+        approval_status="waiting",
+        version=1,
         plan_json={
             "plan_id": str(plan_id),
             "issue_id": str(issue_id),
@@ -565,7 +567,8 @@ def test_plan_reject_records_reason() -> None:
     installation = Installation(id=uuid4(), github_installation_id="1", account_name="octo")
     repository = Repository(id=uuid4(), installation_id=installation.id, owner="octo", name="demo")
     issue = Issue(id=issue_id, repository_id=repository.id, number=1, title="Fix routing")
-    plan = Plan(id=plan_id, issue_id=issue_id, plan_json={"plan_id": str(plan_id), "issue_id": str(issue_id), "rollback_plan": "Close the PR."})
+    plan = Plan(id=plan_id, issue_id=issue_id, version=1, approval_status="waiting",
+                plan_json={"plan_id": str(plan_id), "issue_id": str(issue_id), "rollback_plan": "Close the PR."})
     db = FakeApprovalDb(plan=plan, issue=issue, repository=repository)
 
     response = asyncio.run(
@@ -593,6 +596,7 @@ def test_plan_revise_creates_waiting_plan_version() -> None:
         id=plan_id,
         issue_id=issue_id,
         version=2,
+        approval_status="waiting",
         plan_json={
             "plan_id": str(plan_id),
             "issue_id": str(issue_id),

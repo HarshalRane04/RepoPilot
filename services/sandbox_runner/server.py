@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from http.client import HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -20,17 +21,19 @@ from uuid import UUID
 
 from repopilot_contracts import PolicyDecisionType
 from repopilot_policy_engine import PolicyEngine
+from repopilot_policy_engine.command_output import MAX_OUTPUT_BYTES, capture_output
+from repopilot_policy_engine.command_workspace import command_workspace
 
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_COMMAND_CHARS = 500
-MAX_OUTPUT_BYTES = 8_000
 MAX_TIMEOUT_SECONDS = 900
 WORKSPACE_ROOT = Path(os.getenv("REPOPILOT_SANDBOX_WORKSPACE_ROOT", "/tmp/repopilot-agent-workspaces"))
 SOCKET_PATH = Path(os.getenv("SANDBOX_RUNNER_SOCKET", "/run/repopilot-sandbox/runner.sock"))
 TOKEN = os.getenv("SANDBOX_RUNNER_TOKEN", "")
 EXECUTION_SLOTS = threading.BoundedSemaphore(max(1, min(int(os.getenv("SANDBOX_RUNNER_MAX_CONCURRENCY", "1")), 4)))
 SECRET_PATTERNS = (
+    re.compile(r"(?i)(?:glpat-|sntry[a-z]_|ATAT|lin_api_|xox[baprs]-|xoxe(?:\.xox[bp]|-\d)?-|github_pat_)[A-Za-z0-9_.=+/\-]{8,}"),
     re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+"),
     re.compile(r"(?i)((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;]+"),
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b"),
@@ -38,11 +41,23 @@ SECRET_PATTERNS = (
 
 
 class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+    # Stop accepting work on SIGTERM. server_close waits for accepted checks
+    # within the container's remaining stop grace period.
+    daemon_threads = False
+    timeout = 0.25
+    stopping = False
+
+    def stop(self, _signum, _frame) -> None:
+        # shutdown() would deadlock when called on the serving thread.
+        self.stopping = True
+
+    def verify_request(self, request, client_address) -> bool:
+        return not self.stopping
 
 
 class SandboxRequestHandler(BaseHTTPRequestHandler):
     server_version = "RepoPilotSandbox/1"
+    timeout = 5  # Bound incomplete request reads. Command runtimes have a separate limit.
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path != "/health":
@@ -140,13 +155,20 @@ def execute_request(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         return 403, blocked_result(command, started, str(exc))
     if not args:
         return 400, blocked_result(command, started, "Command did not contain an executable.")
-    return 200, run_process(
-        command=command,
-        args=args,
-        working_directory=working_directory,
-        timeout_seconds=timeout_seconds,
-        started=started,
-    )
+    try:
+        with command_workspace(workspace, working_directory, command=command) as (cwd, env):
+            return 200, run_process(
+                command=command,
+                args=args,
+                working_directory=cwd,
+                timeout_seconds=timeout_seconds,
+                started=started,
+                scratch_env=env,
+            )
+    except ValueError as exc:
+        return 409, blocked_result(command, started, str(exc))
+    except OSError:
+        return 503, blocked_result(command, started, "Could not prepare a clean sandbox. Check runner disk space.")
 
 
 def exact_run_workspace(*, run_id: UUID, workspace_value: str) -> Path:
@@ -205,13 +227,14 @@ def run_process(
     working_directory: Path,
     timeout_seconds: int,
     started: float,
+    scratch_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
         try:
             process = subprocess.Popen(  # noqa: S603 - args are policy-allowlisted and shell is never used.
                 args,
                 cwd=working_directory,
-                env=safe_environment(),
+                env={**safe_environment(), **(scratch_env or {})},
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_file,
                 stderr=stderr_file,
@@ -267,10 +290,7 @@ def blocked_result(command: str, started: float, reason: str) -> dict[str, Any]:
 
 
 def read_tail(handle: Any) -> str:
-    handle.flush()
-    size = handle.tell()
-    handle.seek(max(0, size - MAX_OUTPUT_BYTES))
-    return redact(handle.read(MAX_OUTPUT_BYTES).decode("utf-8", errors="ignore"))
+    return capture_output(handle, redact)
 
 
 def safe_environment() -> dict[str, str]:
@@ -308,9 +328,16 @@ def healthcheck() -> int:
             client.settimeout(2)
             client.connect(str(SOCKET_PATH))
             client.sendall(request)
-            response = client.recv(256)
-        return 0 if b" 200 " in response.splitlines()[0] else 1
-    except OSError:
+            # Headers and body can arrive separately. Closing after the first
+            # recv reported success on malformed responses and broke the writer.
+            with HTTPResponse(client) as response:
+                response.begin()
+                if response.length is None or not 0 < response.length <= 1024:
+                    return 1
+                payload = json.loads(response.read())
+                ok = response.status == 200 and isinstance(payload, dict) and payload.get("status") == "ok"
+                return 0 if ok else 1
+    except (HTTPException, OSError, ValueError):
         return 1
 
 
@@ -323,11 +350,14 @@ def serve() -> None:
             raise SystemExit(f"Refusing to replace non-socket path: {SOCKET_PATH}")
         SOCKET_PATH.unlink()
     server = ThreadingUnixHTTPServer(str(SOCKET_PATH), SandboxRequestHandler)
-    SOCKET_PATH.chmod(0o660)
+    before = signal.signal(signal.SIGTERM, server.stop)
     try:
-        server.serve_forever(poll_interval=0.25)
+        SOCKET_PATH.chmod(0o660)
+        while not server.stopping:
+            server.handle_request()
     finally:
         server.server_close()
+        signal.signal(signal.SIGTERM, before)
         if SOCKET_PATH.is_socket():
             SOCKET_PATH.unlink()
 

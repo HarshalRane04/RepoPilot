@@ -73,9 +73,10 @@ def test_security_finding_list_uses_fixed_query_count() -> None:
 
 def test_run_list_uses_fixed_query_count() -> None:
     _repository, _issue, _plan, run, _pr, _finding, open_step = _graph()
-    db = SequenceDb([[run], [open_step], []])
+    db = SequenceDb([[(run, False)], [open_step], []])
 
     result = asyncio.run(list_runs(limit=50, current_user=CurrentUser(username="viewer", role="viewer"), db=db))
 
     assert result[0]["id"] == str(run.id)
+    assert result[0]["cost_reported"] is False
     assert db.execute_count == 3

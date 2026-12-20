@@ -65,7 +65,7 @@ def test_ghcr_targets_use_released_image_compose_file() -> None:
     assert "COMPOSE_GHCR ?= $(COMPOSE) -f docker-compose.ghcr.yml" in text
     assert "$(COMPOSE_GHCR) pull" in target_body(text, "ghcr-pull")
     assert "$(COMPOSE_GHCR) up -d" in target_body(text, "ghcr-up")
-    assert "$(COMPOSE_GHCR) exec api alembic upgrade head" in target_body(text, "ghcr-migrate")
+    assert "$(COMPOSE_GHCR) exec -T api alembic upgrade head" in target_body(text, "ghcr-migrate")
 
 
 def test_release_hygiene_strict_runs_without_warning_or_failure_placeholder_flags() -> None:
@@ -88,6 +88,8 @@ def test_deployment_smoke_strict_checks_runtime_without_allow_flags() -> None:
 
     assert "scripts/deployment_validate.py" in body
     assert "--check-runtime" in body
+    assert "$(COMPOSE) port api 8000" in body
+    assert "$(COMPOSE) port web 3000" in body
     assert_no_allow_flags(body)
 
 

@@ -64,8 +64,11 @@ jobs:
             args+=(--allow-blocked)
           fi
           PYTHONDONTWRITEBYTECODE=1 python scripts/credential_smoke.py "${args[@]}"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
       - name: Install scanner evidence tools
-        run: python -m pip install semgrep pip-audit
+        run: python -m pip install "semgrep>=1.124,<2.0" "pip-audit>=2.9,<3.0" "uv>=0.8,<1.0"
       - name: Build security scanner snapshot
         run: |
           set -euo pipefail

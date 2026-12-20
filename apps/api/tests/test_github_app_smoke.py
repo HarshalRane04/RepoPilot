@@ -45,11 +45,11 @@ def test_github_app_smoke_blocks_when_credentials_missing(monkeypatch) -> None:
     assert smoke.token_received is False
 
 
-def test_github_app_smoke_persists_verified_marker(monkeypatch) -> None:
+def test_github_app_smoke_persists_verified_marker(monkeypatch, dummy_pem) -> None:
     store = FakeStore()
     effective = SimpleNamespace(
         github_app_id="12345",
-        github_private_key="-----BEGIN PRIVATE KEY-----\nredacted\n-----END PRIVATE KEY-----",
+        github_private_key=dummy_pem(),
         github_private_key_path=None,
         github_installation_id="98765",
         github_webhook_secret="configured-webhook",
@@ -76,11 +76,11 @@ def test_github_app_smoke_persists_verified_marker(monkeypatch) -> None:
     assert "GITHUB_APP_VERIFIED_AT" in store.saved
 
 
-def test_github_app_smoke_redacts_failure_detail(monkeypatch) -> None:
+def test_github_app_smoke_redacts_failure_detail(monkeypatch, dummy_pem) -> None:
     store = FakeStore()
     effective = SimpleNamespace(
         github_app_id="12345",
-        github_private_key="-----BEGIN PRIVATE KEY-----\nredacted\n-----END PRIVATE KEY-----",
+        github_private_key=dummy_pem(),
         github_private_key_path=None,
         github_installation_id="98765",
         github_webhook_secret="configured-webhook",

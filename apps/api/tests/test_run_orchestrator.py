@@ -24,7 +24,7 @@ class FakeDb:
         self.commits = 0
         self.scalar_count = 0
 
-    async def get(self, model, item_id):
+    async def get(self, model, item_id, **_options):
         return self.objects.get((model, item_id))
 
     async def scalar(self, _statement):
@@ -127,7 +127,8 @@ def test_run_orchestrator_executes_to_wait_for_ci(monkeypatch) -> None:
             return ModelPayload(status=ValidationStatus.PASSED, payload={"status": "passed", "findings": []})
 
     class FakeDraftPullRequestService:
-        async def open_draft_pr(self, _db, *, run_id):
+        async def open_draft_pr(self, _db, *, run_id, allow_github_write):
+            assert not allow_github_write
             assert run_id == run.id
             run.state = "WAIT_FOR_CI"
             return ModelPayload(payload={"pr_id": str(uuid4()), "status": "draft"})

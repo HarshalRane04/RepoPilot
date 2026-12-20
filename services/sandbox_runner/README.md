@@ -1,25 +1,19 @@
-# Sandbox Runner Service
+# Sandbox runner
 
-Status: active isolated execution service used by both source and GHCR deployments.
+The default [source](../../docker-compose.yml) and [image](../../docker-compose.ghcr.yml) installations use a separate service to run checks. See the [security boundaries](../../Docs/SECURITY.md) before importing code. Use trusted projects only.
 
-The execution boundary is implemented by `apps/api/app/services/sandbox.py`, the `/runs/{run_id}/sandbox` route, and this local sandbox image.
+## What happens to a command
 
-Current scope:
+1. RepoPilot requires approval for a proposed change. **Run original check** separately authorizes one command on the original snapshot before edits. A comparison can also run against the original or the original plus changed tests. Each job carries its own evidence.
+2. The API or worker uses [the sandbox client](../../apps/api/app/services/sandbox.py) to send an authenticated request over a private Unix socket. Neither service needs a host Docker socket.
+3. The runner rechecks policy, request size, timeout, workspace identity and the selected working directory. It refuses symlinks, paths outside the exact run directory and commands outside the allowed set.
+4. Each validation command gets a fresh working copy, home and cache. The service uses a non-root user, a read-only container filesystem, a read-only source volume, limited resources, a scrubbed environment and no network. A local process backend is available for controlled development tests.
+5. The API or worker stores bounded results and associates them with the job. A passing command alone cannot approve a patch. Recognized empty or fully skipped suites can block a review.
 
-- Require an approved plan before sandbox execution.
-- Re-check command policy before execution.
-- Receive authenticated requests over a Unix-domain socket shared only with the API/worker.
-- Run with Docker `network_mode: none`, a read-only root filesystem, dropped capabilities, CPU/memory/pid limits, and a scrubbed environment.
-- Re-check command policy, exact run-workspace containment, request size, timeout, and output bounds inside the runner.
-- Permit only an existing, non-symlink working directory contained by the exact run workspace, so monorepo validation can run from the relevant project root without weakening containment.
-- Provide Python, the API dependency set, Node, npm, git, `pytest`, `ruff`, and `mypy` in the local image. Repository-specific dependencies still need a prebuilt cache or a purpose-built runner image; the networkless runner never installs packages at execution time.
-- Persist command output as `validation_results` and `agent_steps`.
-- Keep a `local` backend available only for controlled tests/development.
+Build the service with `make sandbox-image`. The [Dockerfile](Dockerfile) includes Python, API dependencies, Node, npm, Git, pytest, Ruff and mypy. Include project-specific dependencies in a separately reviewed image if needed. The bundled runner cannot download dependencies while executing a check.
 
-Build the runner image:
+## Startup and shutdown
 
-```bash
-make sandbox-image
-```
+The image health probe reads the complete bounded `/health` response. The API checks the runner independently during `/ready`. A service reporting HTTP 200 without a healthy status is unavailable.
 
-Generated patch execution happens in copied run workspaces. The API cannot invoke Docker and never receives the host Docker socket; the sandbox runner remains the only execution boundary for validation commands.
+On `SIGTERM` the runner stops accepting requests and waits for accepted checks before releasing its socket. Docker can still terminate the container after the configured grace period. Allow long tests to finish before an upgrade. If a check is interrupted, verify the run and collect a fresh result before relying on it.

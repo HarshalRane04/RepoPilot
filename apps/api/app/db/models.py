@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -105,6 +105,7 @@ class Issue(Base, TimestampMixin):
     title: Mapped[str] = mapped_column(Text, nullable=False)
     body_hash: Mapped[str | None] = mapped_column(String(128))
     body_text: Mapped[str | None] = mapped_column(Text)
+    reference_url: Mapped[str | None] = mapped_column(String(1024), index=True)
     issue_type: Mapped[str | None] = mapped_column(String(64))
     complexity: Mapped[str | None] = mapped_column(String(64))
     risk_score: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -123,6 +124,27 @@ class Plan(Base):
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
+class CodingSession(Base, TimestampMixin):
+    __tablename__ = "coding_sessions"
+    __table_args__ = (
+        Index("ix_coding_sessions_recent", "updated_at"),
+        Index("ix_coding_sessions_task", "issue_id", "updated_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid_pk)
+    issue_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("issues.id", ondelete="CASCADE"))
+    plan_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("plans.id", ondelete="CASCADE"))
+    version: Mapped[int | None] = mapped_column(Integer)
+    client: Mapped[str] = mapped_column(String(16))
+    proposing: Mapped[bool]
+    status: Mapped[str] = mapped_column(String(16), default="running")
+    calls: Mapped[dict[str, int]] = mapped_column(JSONB, default=dict)
+    last_tool: Mapped[str | None] = mapped_column(String(32))
+    proposal_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("plans.id", ondelete="SET NULL"))
+    proposal_version: Mapped[int | None] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
 class AgentRun(Base):
     __tablename__ = "agent_runs"
 
@@ -135,6 +157,9 @@ class AgentRun(Base):
     total_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # A worker returning from a slow command cannot overwrite a concurrent stop.
+    __mapper_args__ = {"version_id_col": state, "version_id_generator": False}
 
 
 class AgentStep(Base):
@@ -167,6 +192,19 @@ class CodeChunk(Base):
     commit_sha: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
+class PatchReview(Base, TimestampMixin):
+    __tablename__ = "patch_reviews"
+    __table_args__ = (UniqueConstraint("run_id", "patch_hash", "reviewer", name="uq_patch_review_reviewer"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid_pk)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False)
+    patch_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    reviewer: Mapped[str] = mapped_column(String(255), nullable=False)
+    viewed_files: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
+    notes: Mapped[dict[str, str]] = mapped_column(JSONB, default=dict, nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Branch(Base, TimestampMixin):
     __tablename__ = "branches"
 
@@ -176,6 +214,26 @@ class Branch(Base, TimestampMixin):
     base_sha: Mapped[str] = mapped_column(String(64), nullable=False)
     head_sha: Mapped[str | None] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(64), default="created", nullable=False)
+
+
+class SavedPull(Base, TimestampMixin):
+    """A personal, read-only snapshot of an existing pull request. Never run or CI evidence."""
+
+    __tablename__ = "saved_pulls"
+    __table_args__ = (UniqueConstraint("reviewer", "url", "access", name="uq_saved_pull_access"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid_pk)
+    reviewer: Mapped[str] = mapped_column(String(255), nullable=False)
+    url: Mapped[str] = mapped_column(String(512), nullable=False)
+    access: Mapped[str] = mapped_column(String(32), nullable=False)
+    repository_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("repositories.id", ondelete="CASCADE"))
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    summary: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    files: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    checks: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
+    viewed_files: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
+    notes: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 
 
 class PullRequest(Base, TimestampMixin):
@@ -205,6 +263,40 @@ class ValidationResult(Base, TimestampMixin):
     patch_hash: Mapped[str | None] = mapped_column(String(64))
     sandbox_backend: Mapped[str | None] = mapped_column(String(64))
     parsed_summary: Mapped[str | None] = mapped_column(Text)
+
+
+class OriginalJob(TimestampMixin):
+    """One optional run against a clean snapshot. Never counted as patch validation."""
+
+    job_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), unique=True, nullable=False, default=uuid_pk)
+    actor: Mapped[str] = mapped_column(String(255), nullable=False)
+    snapshot_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    artifact_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("artifact_records.id", ondelete="SET NULL"))
+
+
+class SourceCheck(Base, OriginalJob):
+    __tablename__ = "source_checks"
+
+    scope_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("agent_runs.id", ondelete="CASCADE"), nullable=False)
+
+
+class CheckComparison(Base, OriginalJob):
+    """The original-source result never participates in a patch gate."""
+
+    __tablename__ = "check_comparisons"
+
+    validation_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("validation_results.id", ondelete="CASCADE"), primary_key=True,
+    )
+    mode: Mapped[str] = mapped_column(String(16), primary_key=True, default="original", server_default="original")
+    test_paths: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
+    evidence_hash: Mapped[str] = mapped_column(String(128), nullable=False)
 
 
 class ArtifactRecord(Base, TimestampMixin):

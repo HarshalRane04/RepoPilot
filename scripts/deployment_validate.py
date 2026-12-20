@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
-import subprocess
+import http.client
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if __package__:
+    from . import workspace_smoke
+else:
+    import workspace_smoke
 
 
 REQUIRED_SERVICES = {"api", "web", "worker", "beat", "postgres", "redis", "storage-init", "sandbox-runner"}
@@ -16,8 +20,6 @@ REQUIRED_VOLUMES = {
     "repository_workspaces",
     "agent_artifacts",
     "sandbox_control",
-    "web_node_modules",
-    "web_next",
 }
 REQUIRED_ENV_KEYS = {
     "POSTGRES_PASSWORD",
@@ -127,8 +129,10 @@ class DeploymentValidationReport:
 
 
 class DeploymentValidator:
-    def __init__(self, *, root: Path) -> None:
+    def __init__(self, *, root: Path, api: int = 8000, web: int = 3001) -> None:
         self.root = root.resolve()
+        self.api = api
+        self.web = web
 
     def validate(self, *, check_runtime: bool = False) -> DeploymentValidationReport:
         report = DeploymentValidationReport(root=str(self.root))
@@ -194,7 +198,7 @@ class DeploymentValidator:
             "cap_drop:": "Sandbox runner must drop Linux capabilities.",
             "no-new-privileges:true": "Sandbox runner must disable privilege escalation.",
             "pids_limit:": "Sandbox runner must enforce a process limit.",
-            "agent_workspaces:": "Sandbox runner must mount only bounded run workspaces.",
+            "agent_workspaces:/tmp/repopilot-agent-workspaces:ro": "Runner input workspaces must be mounted read-only.",
             "sandbox_control:": "Sandbox runner must expose its Unix socket through the control volume.",
         }
         for phrase, detail in sandbox_requirements.items():
@@ -245,7 +249,10 @@ class DeploymentValidator:
             if phrase in compose:
                 report.findings.append(DeploymentFinding(check="ghcr_compose_release_boundary", status="failed", target=phrase, detail=detail))
         sandbox = self.service_block(compose, "sandbox-runner")
-        for phrase in ["network_mode: none", "read_only: true", "cap_drop:", "no-new-privileges:true", "sandbox_control:"]:
+        for phrase in [
+            "network_mode: none", "read_only: true", "cap_drop:", "no-new-privileges:true",
+            "sandbox_control:", "agent_workspaces:/tmp/repopilot-agent-workspaces:ro",
+        ]:
             if phrase not in sandbox:
                 report.findings.append(
                     DeploymentFinding(
@@ -322,35 +329,28 @@ class DeploymentValidator:
                 )
 
     def validate_runtime(self, report: DeploymentValidationReport) -> None:
-        for name, url in {"api_ready": "http://127.0.0.1:8000/ready", "web": "http://127.0.0.1:3001/"}.items():
-            try:
-                status = self.probe_http_status(url)
-                if status >= 400:
-                    report.findings.append(DeploymentFinding(check="runtime_http", status="failed", target=name, detail=f"{url} returned HTTP {status}."))
-            except (RuntimeError, OSError) as exc:
-                report.findings.append(DeploymentFinding(check="runtime_http", status="failed", target=name, detail=f"{url} failed: {exc}."))
-
-    def probe_http_status(self, url: str) -> int:
-        curl_path = shutil.which("curl")
-        if curl_path is None:
-            raise RuntimeError("curl is required for runtime HTTP smoke checks.")
-        last_error = ""
-        for attempt in range(1, 4):
-            result = subprocess.run(
-                [curl_path, "-sS", "-L", "--max-time", "30", "--output", "/dev/null", "--write-out", "%{http_code}", url],
-                capture_output=True,
-                check=False,
-                text=True,
-            )
-            if result.returncode == 0:
-                status_text = result.stdout.strip()[-3:]
-                if not status_text.isdigit():
-                    raise RuntimeError(f"curl returned an invalid HTTP status: {result.stdout.strip()!r}")
-                return int(status_text)
-            last_error = (result.stderr or result.stdout).strip() or f"curl exited with {result.returncode}"
-            if attempt < 3:
-                time.sleep(2)
-        raise RuntimeError(last_error)
+        # Reuse the startup contract. A disconnected page can still return HTTP 200.
+        for name, port in (("api_ready", self.api), ("web", self.web)):
+            for attempt in range(3):
+                try:
+                    if name == "api_ready":
+                        count = workspace_smoke.verify_services(self.api)
+                        detail = f"{count} service checks passed."
+                    else:
+                        loaded = workspace_smoke.verify_page(self.api, workspace_smoke.call(port, "/", raw=True))
+                        detail = "Workspace loaded." if loaded else "Sign-in is configured."
+                    status = "passed"
+                    break
+                except (RuntimeError, OSError, http.client.HTTPException, ValueError) as exc:
+                    status = "failed"
+                    detail = type(exc).__name__ if isinstance(exc, (OSError, http.client.HTTPException, json.JSONDecodeError)) else str(exc)
+                    if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError):
+                        break
+                    if attempt < 2:
+                        time.sleep(2)
+            report.findings.append(DeploymentFinding(
+                check="runtime_http", status=status, target=name, detail=f"Loopback port {port}. {detail}",
+            ))
 
     def read_file(self, relative_path: str, report: DeploymentValidationReport, *, check: str) -> str | None:
         path = self.root / relative_path
@@ -431,6 +431,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--md-out", type=Path, default=None)
     parser.add_argument("--check-runtime", action="store_true")
+    parser.add_argument("--api", type=workspace_smoke.port, default=8000)
+    parser.add_argument("--web", type=workspace_smoke.port, default=3001)
     parser.add_argument("--allow-warnings", action="store_true")
     parser.add_argument("--allow-failures", action="store_true")
     return parser
@@ -438,7 +440,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    report = DeploymentValidator(root=args.root).validate(check_runtime=args.check_runtime)
+    report = DeploymentValidator(root=args.root, api=args.api, web=args.web).validate(check_runtime=args.check_runtime)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report.as_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")

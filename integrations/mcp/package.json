@@ -1,0 +1,15 @@
+{
+  "name": "@repopilot/mcp",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "A task-scoped, local stdio connector for RepoPilot",
+  "engines": { "node": ">=22.18" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  }
+}

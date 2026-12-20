@@ -14,6 +14,8 @@ TERMINAL_STATES = {
     AgentRunState.CANCELLED.value,
     AgentRunState.FAILED.value,
     AgentRunState.MERGED_OR_CLOSED.value,
+    AgentRunState.LOCAL_REVIEWED.value,
+    AgentRunState.INVESTIGATED.value,
 }
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
@@ -38,6 +40,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     },
     AgentRunState.WAIT_FOR_APPROVAL.value: {
         AgentRunState.CREATE_BRANCH.value,
+        AgentRunState.INVESTIGATED.value,
         AgentRunState.REJECTED.value,
         AgentRunState.CANCELLED.value,
     },
@@ -57,21 +60,30 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
         AgentRunState.CANCELLED.value,
     },
     AgentRunState.RUN_LOCAL_VALIDATION.value: {
+        AgentRunState.IMPLEMENT_PATCH.value,
         AgentRunState.RUN_SECURITY_CHECKS.value,
         AgentRunState.FAILED.value,
         AgentRunState.CANCELLED.value,
     },
+    AgentRunState.PUBLISH_REVIEW.value: {
+        AgentRunState.OPEN_DRAFT_PR.value, AgentRunState.FAILED.value, AgentRunState.CANCELLED.value,
+    },
     AgentRunState.RUN_SECURITY_CHECKS.value: {
+        AgentRunState.PUBLISH_REVIEW.value,
         AgentRunState.OPEN_DRAFT_PR.value,
         AgentRunState.FAILED.value,
         AgentRunState.CANCELLED.value,
     },
+    AgentRunState.LOCAL_REVIEW.value: {AgentRunState.LOCAL_REVIEWED.value, AgentRunState.CANCELLED.value},
     AgentRunState.OPEN_DRAFT_PR.value: {
+        AgentRunState.LOCAL_REVIEW.value,
         AgentRunState.WAIT_FOR_CI.value,
         AgentRunState.FAILED.value,
         AgentRunState.CANCELLED.value,
     },
     AgentRunState.WAIT_FOR_CI.value: {
+        AgentRunState.LOCAL_REVIEWED.value,
+        AgentRunState.MERGED_OR_CLOSED.value,
         AgentRunState.READY_FOR_REVIEW.value,
         AgentRunState.FAILED.value,
         AgentRunState.CANCELLED.value,

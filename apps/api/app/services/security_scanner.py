@@ -88,7 +88,7 @@ class SecurityScanner:
 
         blocked = any(finding.severity in {SecuritySeverity.HIGH, SecuritySeverity.CRITICAL} for finding in findings)
         status = ValidationStatus.FAILED if blocked and request.fail_on_findings else ValidationStatus.PASSED
-        if run.state not in {AgentRunState.WAIT_FOR_CI.value, AgentRunState.READY_FOR_REVIEW.value}:
+        if run.state not in {"LOCAL_REVIEW", AgentRunState.WAIT_FOR_CI.value, AgentRunState.READY_FOR_REVIEW.value}:
             await transition_run(
                 db,
                 run=run,

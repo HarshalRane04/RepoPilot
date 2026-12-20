@@ -345,3 +345,34 @@ def test_scanner_snapshot_blocks_when_an_enabled_scan_fails(tmp_path: Path, monk
     assert snapshot.release_scanner_proof_ready is False
     assert any(scanner.name == "semgrep" and scanner.status == "blocked" for scanner in snapshot.scanners)
     assert any(execution.name == "semgrep" and execution.status == "failed" for execution in snapshot.scan_executions)
+
+
+def test_scan_covers_connector_and_excludes_local_checkouts_and_installed_deps(tmp_path: Path, monkeypatch) -> None:
+    from scripts.security_scanner_snapshot import source_fingerprint
+
+    for project in ("apps/web", "integrations/mcp", "integrations/mcp/node_modules/demo", ".local/private", "output/clone"):
+        directory = tmp_path / project
+        directory.mkdir(parents=True)
+        (directory / "package-lock.json").write_text("{}")
+    connector = tmp_path / "integrations/mcp/server.mjs"
+    connector.write_text("export const version = 1")
+    before = source_fingerprint(tmp_path)
+    (tmp_path / "integrations/mcp/node_modules/demo/ignore.js").write_text("ignored")
+    assert before == source_fingerprint(tmp_path)
+    connector.write_text("export const version = 2")
+    assert before != source_fingerprint(tmp_path)
+
+    def runner(command: list[str]) -> subprocess.CompletedProcess[str]:
+        if command[:3] == ["npm", "--prefix", str(connector.parent)]:
+            return subprocess.CompletedProcess(command, 1, "", "simulated audit finding")
+        return successful_scanner_runner(command)
+
+    monkeypatch.setattr("scripts.security_scanner_snapshot.shutil.which", lambda name: f"/bin/{name}")
+    snapshot = collect_snapshot(root=tmp_path, env={"DEPENDENCY_AUDIT_ENABLED": "true", "SEMGREP_ENABLED": "true"}, runner=runner)
+    assert snapshot.dependency_manifests == ["apps/web/package-lock.json", "integrations/mcp/package-lock.json"]
+    executions = {scan.name: scan for scan in snapshot.scan_executions}
+    assert str(connector.parent) in executions["semgrep"].command
+    assert executions["npm-audit"].status == "passed"
+    assert executions["npm-audit:integrations/mcp"].status == "failed"
+    assert any("npm-audit:integrations/mcp" in blocker for blocker in snapshot.blockers)
+    assert not snapshot.release_scanner_proof_ready

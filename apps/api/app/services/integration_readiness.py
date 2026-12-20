@@ -191,7 +191,7 @@ class IntegrationReadinessService:
                 name="LLM model gateway",
                 state=IntegrationState.PLACEHOLDER,
                 mode="mock_model",
-                detail="The deterministic mock model keeps tests stable but cannot perform real planning or patch generation.",
+                detail="The built-in planner prepares exact replacements and tests supplied edits without model calls.",
                 next_step="Set MODEL_PROVIDER, MODEL_NAME, and MODEL_API_KEY for the selected provider.",
             )
         provider = provider_by_id(self.config.model_provider)
@@ -205,7 +205,7 @@ class IntegrationReadinessService:
             )
         model_known = (
             self._configured(self.config.model_name)
-            if provider.id == OPENROUTER_PROVIDER_ID
+            if provider.id == OPENROUTER_PROVIDER_ID or self.config.model_provider_verified_model == f"{provider.id}:{self.config.model_name}"
             else self.config.model_name in model_ids_for_provider(self.config.model_provider)
         )
         if not model_known:
@@ -245,9 +245,10 @@ class IntegrationReadinessService:
             return IntegrationStatus(
                 name="Model fallback policy",
                 state=IntegrationState.CONFIGURED,
-                mode="fallback_allowed_local",
+                mode="fallback_allowed_local" if self.config.allow_model_fallback else "fallback_disabled_local",
                 required_for_production=False,
-                detail="Local mode may use deterministic fallback for repeatable tests and offline demos.",
+                detail=("Live provider failures may use an explicitly enabled local fallback." if self.config.allow_model_fallback
+                        else "Live provider failures surface an error. Local planning works independently."),
                 next_step="Disable fallback outside local mode unless running a diagnostic environment.",
             )
         if self.config.allow_model_fallback:
@@ -354,12 +355,10 @@ class IntegrationReadinessService:
         executions = payload.get("scan_executions")
         if not isinstance(fingerprint, str) or len(fingerprint) != 64 or not isinstance(executions, list):
             return None
-        required = {"semgrep", "pip-audit", "npm-audit"}
-        passed = {
-            str(item.get("name"))
-            for item in executions
-            if isinstance(item, dict) and item.get("status") == "passed" and item.get("exit_code") == 0
-        }
+        required = {"semgrep", "pip-audit", "npm-audit", "npm-audit:integrations/mcp"}
+        if any(not isinstance(item, dict) or item.get("status") != "passed" or item.get("exit_code") != 0 for item in executions):
+            return None
+        passed = {str(item.get("name")) for item in executions}
         return payload if required <= passed else None
 
     def _sandbox_execution(self) -> IntegrationStatus:

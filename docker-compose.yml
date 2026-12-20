@@ -23,6 +23,8 @@ services:
       retries: 10
 
   storage-init:
+    # The source build produces this exact image alongside the sandbox.
+    pull_policy: never
     image: ${REPOPILOT_SANDBOX_IMAGE:-repopilot-sandbox:local}
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
@@ -76,7 +78,7 @@ services:
       GITHUB_APP_VERIFIED_INSTALLATION_ID: ${GITHUB_APP_VERIFIED_INSTALLATION_ID:-}
       GITHUB_WRITE_SMOKE_VERIFIED_AT: ${GITHUB_WRITE_SMOKE_VERIFIED_AT:-}
       GITHUB_OAUTH_CALLBACK_URL: ${GITHUB_OAUTH_CALLBACK_URL:-http://localhost:8000/auth/github/callback}
-      WEB_APP_URL: ${WEB_APP_URL:-http://localhost:3001}
+      WEB_APP_URL: ${WEB_APP_URL:-http://localhost:${REPOPILOT_HOST_WEB_PORT:-3001}}
       GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
       GITHUB_WEB_BASE_URL: ${GITHUB_WEB_BASE_URL:-https://github.com}
       GITHUB_WRITES_ENABLED: ${GITHUB_WRITES_ENABLED:-false}
@@ -126,16 +128,13 @@ services:
       REPOPILOT_ARTIFACT_RETENTION_INTERVAL_SECONDS: ${REPOPILOT_ARTIFACT_RETENTION_INTERVAL_SECONDS:-86400}
       REPOPILOT_ARTIFACT_RETENTION_DRY_RUN: ${REPOPILOT_ARTIFACT_RETENTION_DRY_RUN:-true}
     ports:
-      - "8000:8000"
+      - "${REPOPILOT_BIND_HOST:-127.0.0.1}:${REPOPILOT_HOST_API_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8000/health"]
       interval: 10s
       timeout: 3s
       retries: 10
     volumes:
-      - ./apps/api:/app/apps/api
-      - ./packages:/app/packages
-      - ./scripts:/app/scripts:ro
       - ./Docs/release-artifacts:/app/release-artifacts:ro
       - ./.local/repopilot-secrets:/home/appuser/.repopilot
       - agent_workspaces:/tmp/repopilot-agent-workspaces
@@ -149,7 +148,6 @@ services:
         condition: service_healthy
       sandbox-runner:
         condition: service_healthy
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 
   worker:
     build:
@@ -208,9 +206,6 @@ services:
       REPOPILOT_ARTIFACT_STORE_ROOT: ${REPOPILOT_ARTIFACT_STORE_ROOT:-/tmp/repopilot-artifacts}
       REPOPILOT_ARTIFACT_INLINE_MAX_BYTES: ${REPOPILOT_ARTIFACT_INLINE_MAX_BYTES:-12000}
     volumes:
-      - ./apps/api:/app/apps/api
-      - ./packages:/app/packages
-      - ./scripts:/app/scripts:ro
       - ./.local/repopilot-secrets:/home/appuser/.repopilot
       - agent_workspaces:/tmp/repopilot-agent-workspaces
       - repository_workspaces:/tmp/repopilot-repositories
@@ -223,7 +218,13 @@ services:
         condition: service_healthy
       sandbox-runner:
         condition: service_healthy
-    command: celery -A app.worker.celery_app worker --loglevel=INFO
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping --destination celery@$$HOSTNAME --timeout 3"]
+      interval: 30s
+      timeout: 8s
+      start_period: 10s
+      retries: 3
+    command: celery -A app.worker.celery_app worker --loglevel=INFO --concurrency=${REPOPILOT_WORKER_CONCURRENCY:-2}
 
   beat:
     build:
@@ -247,8 +248,6 @@ services:
       REPOPILOT_RUNTIME_SECRETS_KEY_PATH: ${REPOPILOT_RUNTIME_SECRETS_KEY_PATH:-/home/appuser/.repopilot/runtime-secrets.key}
       REPOPILOT_RUNTIME_SECRETS_STORE_PATH: ${REPOPILOT_RUNTIME_SECRETS_STORE_PATH:-/home/appuser/.repopilot/runtime-secrets.json}
     volumes:
-      - ./apps/api:/app/apps/api
-      - ./packages:/app/packages
       - ./.local/repopilot-secrets:/home/appuser/.repopilot
       - agent_workspaces:/tmp/repopilot-agent-workspaces
       - agent_artifacts:/tmp/repopilot-artifacts
@@ -263,21 +262,18 @@ services:
     build:
       context: .
       dockerfile: apps/web/Dockerfile
-      target: development
+      target: runner
     environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      INTERNAL_API_URL: http://api:8000
+      REPOPILOT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:${REPOPILOT_HOST_API_PORT:-8000}}
     ports:
-      - "3001:3000"
-    volumes:
-      - ./apps/web:/app/apps/web
-      - web_node_modules:/app/apps/web/node_modules
-      - web_next:/app/apps/web/.next
+      - "${REPOPILOT_BIND_HOST:-127.0.0.1}:${REPOPILOT_HOST_WEB_PORT:-3001}:3000"
     depends_on:
       api:
         condition: service_healthy
-    command: npm run dev -- --hostname 0.0.0.0 --webpack
 
   sandbox-runner:
+    pull_policy: build
     build:
       context: .
       dockerfile: services/sandbox_runner/Dockerfile
@@ -296,9 +292,9 @@ services:
     mem_limit: ${SANDBOX_MEMORY_LIMIT:-1g}
     cpus: ${SANDBOX_CPUS:-1.0}
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1770
+      - /tmp:rw,noexec,nosuid,size=640m,uid=10001,gid=10001,mode=1770
     volumes:
-      - agent_workspaces:/tmp/repopilot-agent-workspaces
+      - agent_workspaces:/tmp/repopilot-agent-workspaces:ro
       - sandbox_control:/run/repopilot-sandbox
     depends_on:
       storage-init:
@@ -306,8 +302,6 @@ services:
 
 volumes:
   postgres_data:
-  web_node_modules:
-  web_next:
   agent_workspaces:
   repository_workspaces:
   agent_artifacts:

@@ -61,7 +61,7 @@ class FakeDb:
         self.added: list[object] = []
         self.commits = 0
 
-    async def get(self, model, item_id):
+    async def get(self, model, item_id, **_options):
         if model is AgentRun and self.run.id == item_id:
             return self.run
         if model is Plan and self.plan.id == item_id:
@@ -107,7 +107,7 @@ def test_implementation_agent_uses_tool_executor_for_source_and_test_patch(monke
         issue_id=str(issue_id),
         files_to_inspect=["apps/api/app/api/routes/repos.py"],
         files_to_modify=["apps/api/app/api/routes/repos.py"],
-        tests_to_add=["apps/api/tests/"],
+        tests_to_add=["apps/api/tests/test_repositories.py"],
         commands_to_run=["python3 -m pytest tests/test_repositories.py"],
         rollback_plan="Close the generated branch.",
     )

@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from app.services.model_catalog import ModelProviderOption
+from app.services.model_catalog import ModelProviderOption, provider_model_endpoints, provider_request_auth
 from app.services.url_safety import provider_base_url as safe_provider_base_url
 
 
@@ -45,8 +45,8 @@ async def verify_model_provider(
         safe_base_url = safe_provider_base_url(base_url, default_base_url=provider.default_base_url, provider_id=provider.id)
     except ValueError:
         return _result(False, provider.id, model, "Provider base URL failed safety validation.", checked_at, started)
-    endpoint = _models_endpoint(provider_id=provider.id, base_url=safe_base_url)
-    headers = _headers(provider_id=provider.id, api_key=api_key)
+    endpoint = provider_model_endpoints(provider_id=provider.id, base_url=safe_base_url)[0]
+    headers, _ = provider_request_auth(provider_id=provider.id, api_key=api_key)
 
     try:
         async with httpx.AsyncClient(timeout=min(max(timeout_seconds, 5), 30)) as client:
@@ -68,43 +68,23 @@ async def verify_model_provider(
     return _result(found, provider.id, model, detail, checked_at, started)
 
 
-def _models_endpoint(*, provider_id: str, base_url: str) -> str:
-    clean = base_url.rstrip("/")
-    if provider_id == "google":
-        return f"{clean}/v1beta/models"
-    return f"{clean}/models"
-
-
-def _headers(*, provider_id: str, api_key: str) -> dict[str, str]:
-    if provider_id == "google":
-        return {"Accept": "application/json", "x-goog-api-key": api_key}
-    if provider_id == "anthropic":
-        return {
-            "Accept": "application/json",
-            "anthropic-version": "2023-06-01",
-            "x-api-key": api_key,
-        }
-    return {
-        "Accept": "application/json",
-        "Authorization": f"Bearer {api_key}",
-    }
-
-
 def _response_mentions_model(*, response: httpx.Response, model: str) -> bool:
     try:
         payload = response.json()
     except ValueError:
-        return model in response.text
+        return False
     return _contains_model(payload, model)
 
 
 def _contains_model(value: Any, model: str) -> bool:
-    if isinstance(value, str):
-        return value == model or value.endswith(f"/{model}")
     if isinstance(value, dict):
-        return any(_contains_model(item, model) for item in value.values())
-    if isinstance(value, list):
-        return any(_contains_model(item, model) for item in value)
+        value = value.get("data") or value.get("models") or value.get("items") or value.get("results")
+    if not isinstance(value, list):
+        return False
+    for entry in value:
+        identifier = (entry.get("id") or entry.get("name")) if isinstance(entry, dict) else entry
+        if isinstance(identifier, str) and identifier.removeprefix("models/") == model.removeprefix("models/"):
+            return True
     return False
 
 

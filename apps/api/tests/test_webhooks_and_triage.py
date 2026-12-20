@@ -410,7 +410,7 @@ def test_triage_detects_bug_and_acceptance_criteria() -> None:
     assert result.confidence > 0.5
 
 
-def test_triage_with_model_falls_back_and_records_trace() -> None:
+def test_local_triage_plans_without_recording_an_inference() -> None:
     run = AgentRun(id=uuid4(), state="TRIAGE_ISSUE", total_tokens=0, total_cost=0.0)
     db = FakeTriageDb(run)
 
@@ -425,8 +425,8 @@ def test_triage_with_model_falls_back_and_records_trace() -> None:
     )
 
     assert result.recommended_action == "plan"
-    assert run.total_tokens > 0
-    assert any(isinstance(item, LLMTrace) and item.agent_name == "triage" for item in db.added)
+    assert run.total_tokens == 0
+    assert not any(isinstance(item, LLMTrace) for item in db.added)
 
 
 def test_triage_escalates_prompt_injection() -> None:

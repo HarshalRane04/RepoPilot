@@ -1,26 +1,25 @@
-import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import { GeistSans } from "geist/font/sans";
+import { GeistMono } from "geist/font/mono";
+import { publicApiBaseUrl } from "../lib/http";
 import "./globals.css";
 
-const inter = Inter({
-  subsets: ["latin"],
-  display: "swap",
-  weight: ["400", "500", "600", "700", "800"],
-  variable: "--font-sans"
-});
-
 export const metadata: Metadata = {
-  title: "RepoPilot AI",
-  description: "Local-first GitHub issue planning and gated draft-PR workflows with human approval, validation evidence, and security checks.",
-  icons: {
-    icon: "/favicon.ico"
-  }
+  title: "RepoPilot",
+  description: "Local-first GitHub issue planning, agent execution and patch review with evidence for each change.",
+  icons: { icon: "/pilot.svg" },
 };
 
+export const viewport: Viewport = { width: "device-width", initialScale: 1, colorScheme: "dark light" };
+
+const restoreTheme = `try {
+  const theme = localStorage.getItem('repopilot.theme');
+  if (['light','dark','system'].includes(theme)) document.documentElement.dataset.theme = theme;
+} catch {}`;
+
 export default function RootLayout({ children }: { children: React.ReactNode }) {
-  return (
-    <html lang="en" className={inter.variable}>
-      <body>{children}</body>
-    </html>
-  );
+  return <html lang="en" className={`${GeistSans.variable} ${GeistMono.variable}`} suppressHydrationWarning>
+    <head><script dangerouslySetInnerHTML={{ __html: restoreTheme }} /></head>
+    <body data-api-base={publicApiBaseUrl()}>{children}</body>
+  </html>;
 }

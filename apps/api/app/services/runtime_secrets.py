@@ -52,15 +52,28 @@ MODEL_RUNTIME_SECRET_FIELDS = {
     "MODEL_BASE_URL": "model_base_url",
     "MODEL_REASONING_LEVEL": "model_reasoning_level",
     "MODEL_PROVIDER_VERIFIED_AT": "model_provider_verified_at",
+    "MODEL_COMPLETION_TESTED_AT": "model_completion_tested_at",
     "MODEL_PROVIDER_VERIFIED_MODEL": "model_provider_verified_model",
 }
 
+REPORT_CREDENTIALS = {
+    "REPOPILOT_LINEAR_READER": "linear_reader",
+    "REPOPILOT_SLACK_READER": "slack_reader",
+    "REPOPILOT_GITLAB_READER": "gitlab_reader",
+    "REPOPILOT_JIRA_READER": "jira_reader",
+    "REPOPILOT_SENTRY_READER": "sentry_reader",
+    "REPOPILOT_LINEAR_API_KEY": "linear_api_key",
+    "REPOPILOT_SLACK_BOT_TOKEN": "slack_bot_token",
+}
+
 RUNTIME_SECRET_FIELDS = {
+    **REPORT_CREDENTIALS,
     **GITHUB_RUNTIME_SECRET_FIELDS,
     **MODEL_RUNTIME_SECRET_FIELDS,
 }
 
 SECRET_FIELD_NAMES = {
+    *REPORT_CREDENTIALS,
     "GITHUB_CLIENT_SECRET",
     "SESSION_SECRET_KEY",
     "GITHUB_WEBHOOK_SECRET",
@@ -118,21 +131,43 @@ class RuntimeSecretStore:
             self._value_cache[cache_key] = dict(values)
         return values
 
-    def save_values(self, values: dict[str, str]) -> None:
+    def save_values(self, values: dict[str, str], *, clear: set[str] | None = None) -> None:
+        """Apply new values and stale-field tombstones in a single atomic file replacement."""
         clean_values = {key: value.strip() for key, value in values.items() if key in RUNTIME_SECRET_FIELDS and value.strip()}
-        current = self.load_values()
-        current.update(clean_values)
-        cleared = self._cleared_values() - set(clean_values)
-        self._write_values(current, cleared=cleared)
+        with self._cache_lock:
+            current = self.load_values()
+            cleared = (self._cleared_values() | ((clear or set()) & RUNTIME_SECRET_FIELDS.keys())) - set(clean_values)
+            for key in cleared:
+                current.pop(key, None)
+            current.update(clean_values)
+            self._write_values(current, cleared=cleared)
+
+    def saved_model_key(self) -> dict[str, str] | None:
+        """Expose only the provider and store revision, never key material or an environment key."""
+        with self._cache_lock:
+            stored = self.load_values()
+            if not _configured_runtime_value(stored.get("MODEL_API_KEY")):
+                return None
+            provider = next(iter(_configured_model_api_keys(self.config, stored)), None)
+            revision = self._read_store().get("updated_at")
+            if not provider or not isinstance(revision, str) or not revision:
+                return None
+            return {"provider": provider, "revision": revision}
+
+    def forget_model_key(self, provider: str, revision: str) -> bool:
+        with self._cache_lock:
+            if self.saved_model_key() != {"provider": provider, "revision": revision}:
+                return False
+            # Leave tombstones so a different key from the environment cannot silently replace it.
+            self.save_values({"MODEL_PROVIDER": "mock", "MODEL_NAME": "mock-planner"},
+                             clear=set(MODEL_RUNTIME_SECRET_FIELDS))
+            return True
 
     def delete_values(self, keys: set[str]) -> None:
         valid_keys = {key for key in keys if key in RUNTIME_SECRET_FIELDS}
         if not valid_keys:
             return
-        current = self.load_values()
-        for key in valid_keys:
-            current.pop(key, None)
-        self._write_values(current, cleared=self._cleared_values() | valid_keys)
+        self.save_values({}, clear=valid_keys)
 
     def _write_values(self, values: dict[str, str], *, cleared: set[str] | None = None) -> None:
         clean_values = {key: value.strip() for key, value in values.items() if key in RUNTIME_SECRET_FIELDS and value.strip()}

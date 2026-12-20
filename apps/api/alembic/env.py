@@ -4,6 +4,7 @@ from logging.config import fileConfig
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
+from sqlalchemy.exc import OperationalError
 
 from app.core.config import settings
 from app.db import models
@@ -45,7 +46,22 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
 
-    with connectable.connect() as connection:
+    try:
+        connection = connectable.connect()
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", "") == "28P01" or "password authentication failed" in str(exc.orig).lower():
+            raise SystemExit(
+                "PostgreSQL rejected the password. No migrations ran. If this Compose project already has data, "
+                "restore its original .env and runtime secret store or start it from the original checkout. "
+                "Keep the database volume. For a separate workspace use a different COMPOSE_PROJECT_NAME "
+                "and free host ports. See Docs/QUICKSTART.md."
+            ) from None
+        raise SystemExit(
+            "Could not connect to the migration database. Check that PostgreSQL is ready, the host is reachable "
+            "and ALEMBIC_DATABASE_URL points to the expected database. No migrations ran."
+        ) from None
+
+    with connection:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():

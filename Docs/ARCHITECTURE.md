@@ -1,76 +1,62 @@
-# RepoPilot AI Architecture
+# RepoPilot architecture
 
-RepoPilot AI is organized around a deterministic control plane and auditable agent execution.
+RepoPilot is a single-tenant workspace for capturing work, reviewing a proposed change and inspecting what ran. Start with the [walkthrough](DEMO_SCRIPT.md). [Verification](VERIFICATION.md) distinguishes tested local paths from credentialed ones.
 
-## Implemented Architecture
+## From source to evidence
 
-- `apps/api`: FastAPI service for health, dashboard APIs, webhook intake, planning, policy review, and run control.
-- `apps/web`: Next.js dashboard shell.
-- `packages/shared_contracts`: Pydantic contracts shared by API, workers, and future agent modules.
-- `apps/api/alembic`: database migrations for the core lifecycle schema.
-- `docker-compose.yml`: local platform runtime with API, worker, beat, web, Postgres/pgvector, Redis, a one-shot non-root volume initializer, and the isolated sandbox runner.
-- `app.services.github_webhooks`: HMAC verification and payload normalization.
-- `app.services.github_ingestion`: minimized event storage, delivery dedupe, row-locked idempotent processing, installation/repo/issue upserts, run creation, trusted CI ingestion, and worker processing.
-- `app.worker.tasks`: bounded event retries, broker-outage reconciliation, periodic cleanup, and asynchronous approved-run execution.
-- `app.services.github_app`: GitHub App JWT/token provider plus read/write API client. Reads require configured credentials; writes additionally require `GITHUB_WRITES_ENABLED=true` and downstream evidence gates.
-- `app.services.integration_readiness`: runtime readiness checks for GitHub App credentials, OAuth, model gateway, security tools, OTLP export, and secret placeholders.
-- `app.services.state_machine`: explicit state-transition guard for the canonical issue-to-PR flow.
-- `app.services.triage`: prompt-injection-aware deterministic triage with structured model-gateway enrichment and evidence-constrained fallback.
-- `app.services.repository_workspace`: bounded GitHub archive acquisition, traversal/symlink rejection, atomic canonical-workspace replacement, and commit binding.
-- `app.services.repo_indexer`: repository scanner, semantic chunker, embedding writer, content-fingerprint reuse, HNSW/lexical candidate retrieval, and cited context packs.
-- `app.services.planning`: deterministic planning service that creates `plans`, links `agent_runs`, records context retrieval and policy review steps, and waits for approval.
-- `app.services.policy`: deny-by-default policy engine for command allowlists, high-risk path escalation, and plan-level decisions.
-- `app.services.sandbox`: client for the authenticated Unix-socket execution service; direct local execution exists only for controlled local tests.
-- `app.services.implementation_agent`: approved-run implementation lane with bounded iterative read-tool exploration, repeated-call suppression, scoped write tools, retry feedback, diff capture, and patch-bound sandbox validation.
-- `app.services.run_orchestrator`: asynchronous approved-plan execution through implementation, validation, security, and draft-PR stages, stopping at trusted CI.
-- `app.services.security_scanner`: deterministic scanner for secret-like text, prompt-injection phrases, and high-risk generated patch paths.
-- `app.services.draft_pr`: local branch/PR record creator that requires approved plans, passing validation, and clean blocking-security gates.
-- `app.services.ci_analyzer`: trusted/simulated evidence separation, bounded failure-log summarization, patch-generation gate checks, and ready-for-review promotion.
-- `app.services.artifacts`: local evidence storage, SHA-256 verification, retention tombstones, and authorized list/download backing.
-- `app.services.observability`: run trace aggregation across steps, validation results, security findings, PRs, audit logs, LLM traces, and artifacts.
-- `app.services.eval_runner`: benchmark-style metric collection and `eval_runs` report creation.
-- `app.services.audit`: audit log writes for webhook and triage activity.
-- `services/sandbox_runner`: non-root Unix-socket execution service with a networkless Compose boundary, read-only root filesystem, dropped capabilities, and resource/output limits.
+```mermaid
+flowchart LR
+    G["Git selection or folder"] --> S["Local snapshot"]
+    H["Installed GitHub repository"] --> S
+    T["Report or request"] --> P["Versioned plan"]
+    S --> P
+    P -->|explicit original check| B["Baseline log"]
+    B --> P
+    A["Editor or MCP client"] -->|proposal| P
+    P -->|review and approve| R["Worker and isolated copy"]
+    R --> V["Patch, checks and scan"]
+    V --> D["Human review"]
+    S -->|optional comparison| D
+    D -->|local| E["Export or reviewed Git correction"]
+    D -->|separate confirmation| F["GitHub draft and CI"]
+    X["Existing GitHub pull request"] --> Y["Read-only revision and personal notes"]
+```
 
-## Control Plane
+### 1. Select the work
 
-Every agent run persists state transitions in `agent_runs` and `agent_steps`. The current worker creates a triage run from issue webhooks. Planning creates a second auditable run in `WAIT_FOR_APPROVAL`, stores the context pack and policy decision, and blocks run start until a plan is approved.
+The Next.js app in `apps/web` renders one `/workspace` bootstrap with identity, runtime facts, repository summaries, finding count and a queue page. The browser revalidates on focus and refreshes active work more often. SWR keys include the relevant filters and resource identity. Full plans, traces, patch text and logs load on demand. Browser-local drafts and saved views are distinct from server records.
 
-The control plane now publishes its allowed transitions through `GET /settings/state-machine` and uses a transition guard before moving an implementation run through `CREATE_BRANCH`, `IMPLEMENT_PATCH`, `GENERATE_TESTS`, `RUN_LOCAL_VALIDATION`, `RUN_SECURITY_CHECKS`, `OPEN_DRAFT_PR`, `WAIT_FOR_CI`, and `READY_FOR_REVIEW`. Invalid skips such as `WAIT_FOR_APPROVAL -> READY_FOR_REVIEW` are blocked before they can create misleading evidence.
+`apps/api/app/api/routes/workspace.py` computes counts, latest state and the visible page together. Latest runs, plans, events, dispatches and pull requests have deterministic ordering. The queue filters before pagination. Proposal details are projected for visible rows. `run_scope.py` distinguishes planned, proposed and recorded paths and attaches commands for the latest patch. The focused timeline is a summary. Completion and export always use the review service.
 
-Canonical implemented flow:
+`report_links.py` validates one reference and `report_reader.py` supports selected, bounded reads. Storing a reference is separate from sending text to a planner. Existing GitHub PRs go through `saved_pulls.py` and `pull_reader.py`. Their file reviews belong to a reader and revision. They do not start an implementation run.
 
-1. `VALIDATE_WEBHOOK`, `NORMALIZE_EVENT`, and `TRIAGE_ISSUE` are created from issue webhooks.
-2. `POST /repos/{repo_id}/acquire` safely refreshes canonical source and populates `code_chunks`; the lower-level `/index` route remains for already staged server-managed source.
-3. `POST /issues/{issue_id}/plan` retrieves cited context, creates an implementation plan, evaluates policy, and leaves the run in `WAIT_FOR_APPROVAL`.
-4. `POST /plans/{plan_id}/approve` records the approving user and policy decision. Escalated plans require an `owner` or `maintainer` role.
-5. `POST /runs/{run_id}/execute` queues the approved run and persists queued/running/completed orchestration steps. The worker executes the bounded implementation agent, patch-bound validation, security scan, and draft-PR creation before stopping at `WAIT_FOR_CI`. Celery Beat reconciles only queued/running attempts older than the worker hard limit, records failure evidence, and unlocks a safe requeue or fresh isolated retry.
-6. Manual `/start`, `/implement`, `/security-scan`, and `/open-draft-pr` routes remain recovery/debug controls, with the same state and evidence gates.
-7. Trusted `workflow_run`, `check_run`, and `check_suite` webhooks can qualify a clean run for `READY_FOR_REVIEW`; the admin-only `/prs/{pr_id}/ci` route records non-promoting simulation evidence.
-8. `GET /runs/{run_id}/trace`, `/metrics/overview`, and `/evals/reports` provide the observability and release-evidence surfaces.
-9. `issue_comment` events normalize `/repopilot approve`, `/repopilot reject`, `/repopilot revise`, and `/repopilot stop` commands into audited control-plane actions after credentialed collaborator-permission checks.
-10. Failed trusted workflow events retain the GitHub run ID and may fetch a size-bounded, redacted log archive before CI diagnosis.
+### 2. Establish source and intent
 
-## Data Plane
+`scripts/repopilot.py` reads local Git objects, the index or named working files. The browser folder picker inventories names and sizes before reading the selected files. The server accepts bounded text and validates paths. Neither route gives the API a user-specified host checkout to write into. `local_projects.py` builds a private snapshot. Installed GitHub source uses `repository_workspace.py` and the indexer. The index stores retrieval chunks, provider metadata and content identity. The API avoids fetching embeddings to show a list of repositories.
 
-PostgreSQL stores lifecycle state, minimized/redacted webhook envelopes with original payload hashes, retry metadata, installations, repositories, issues, approvals, patch-bound validation/security evidence, artifact provenance, traces, and evaluations. `code_chunks.embedding` is fixed at 1536 dimensions and indexed with pgvector HNSW; external source transfer remains opt-in.
+An issue can have sequential plan versions and more than one run. `planning.py`, `plan_contract.py`, `change_review.py` and `source_identity.py` separate task text, selected files, proposed edits, test intent, project directory, policy and indexed revision. A free-form task can wait for edits. Corrections produce another decision while preserving older evidence. A retry of an eligible run can retain its approved plan. State transitions appear in `agent_steps`. See `GET /settings/state-machine`.
 
-## Sandbox Boundary
+`integrations/mcp` is an optional stdio process on the operator's machine. The API exposes a projection for one local task. The client can request only the capabilities chosen at launch. A proposal uses the same plan revision path as supplied edits. The connector has no approval, dispatch, merge or publication tool. See [integration boundaries](INTEGRATIONS.md).
 
-API and worker send authenticated bounded requests over a read-only shared Unix-socket mount. The runner itself has no network, a read-only root filesystem, dropped Linux capabilities, CPU/memory/pid limits, a scrubbed environment, exact UUID workspace containment, and a bounded nested working directory for monorepos. Generated patches are applied only in copied run workspaces under `/tmp/repopilot-agent-workspaces`. Patch identity is derived from the complete changed-file SHA-256 manifest, and the draft-PR path recomputes it immediately before any write. Real GitHub writes remain behind credentials, write mode, current-patch validation/security evidence, and permission checks.
+### 3. Run a check
 
-## Production Readiness Boundary
+PostgreSQL with pgvector is authoritative for issues, plans, runs, verified deliveries, checks, artifacts, reviews and the audit trail. Redis and Celery transport work. API and worker must agree on the execution contract. Beat handles scheduled maintenance and recovery. `/ready` checks service dependencies including worker reachability. `/settings/readiness` covers a broader operational configuration.
 
-`GET /settings/readiness` is the source of truth for whether RepoPilot is still in local prototype mode or ready for credentialed operation. It reports:
+`run_orchestrator.py` dispatches an approved run. `implementation_agent.py` resolves allowed paths and commands and delegates model tools through the executor. An exact replacement or submitted edit can execute without a generation call. Source and approval identity are checked again before work. Edits happen on a copy. The runner receives bounded requests over an authenticated Unix socket. The default Compose runner has no network, a read-only root, constrained temporary storage and a non-root user. Trusted inputs are still required.
 
-- GitHub webhook secret status.
-- GitHub App ID/private-key status.
-- GitHub OAuth client/session-secret status.
-- GitHub write mode.
-- Runtime secret encryption key posture.
-- LLM model gateway status.
-- Non-local model fallback policy.
-- External security-tool status.
-- OpenTelemetry exporter status.
+| Question | Persisted evidence |
+| --- | --- |
+| Does the original already fail? | `original_check.py` records a separately authorized source check before edits. |
+| Did this patch pass? | `ValidationResult` records the command, status, backend, duration, log and patch identity. A complete suite and matching scan are checked independently. |
+| Does the new test detect the bug? | `check_comparison.py` can replay a chosen check on clean source or source with just the recognized changed tests. Those results never count as a passing patch check. |
+| What if the task changed? | The run, plan, source, validation and patch identity used for display or replay must still match. A later plan cannot silently repurpose a previous approval. |
 
-Real GitHub write actions must remain disabled until the readiness blockers are cleared. The local dashboard displays this state so the operator can see exactly why the system is not yet production-ready.
+### 4. Review and return
+
+`review_patch.py` reconstructs the recorded change and `review_evidence.py` checks the patch, suite, scan and review progress. Local review can finish without GitHub. The Git return helper validates the base and existing paths, skips files already correct and previews any residual patch. Applying that correction is explicit. No Git commit is made.
+
+For an installed target in write mode, `draft_pr.py` rechecks the current base, approval, reviewed patch, proof and confirmation hash before publication. `pull_ci.py` separates trusted CI for the published revision from manually supplied evidence. Publication, CI success and merge are different events.
+
+## Storage and operation
+
+The source Compose file and image-based variant define the web app, API, worker, scheduler, Postgres, Redis, runner and a one-shot volume initializer. Use `make dev` only for development mounts. Run copies, repository source, artifacts, database and encrypted runtime credentials have different retention requirements. See [operations](RUNBOOK.md), [security](SECURITY.md) and [deployment](DEPLOYMENT_GUIDE.md).
