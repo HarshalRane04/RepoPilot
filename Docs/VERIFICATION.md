@@ -4,7 +4,7 @@
 
 **Scope.** This records reproducible engineering checks, real public read-only observations and synthetic cases. It does not establish production readiness, a speedup on other hardware or a reason every team would switch. There were no end-user interviews, external posts, payments, installations on live accounts or remote Git writes.
 
-The source Compose workflow and the release Compose definition both completed the six local workflows. The latter used local image overrides with pulls disabled. It did not fetch or publish a release from GHCR. The six workflows took 14.0 seconds in one fresh source installation and 12.9 seconds in the distribution test, excluding build, startup, migration, MCP and provider tests. These are local observations.
+The source Compose workflow and the release Compose definition both completed the six local workflows. The latter used local image overrides with pulls disabled. It did not fetch or publish a release from GHCR. The six workflows took 14.0 seconds on one fresh source installation and 12.9 seconds in the corresponding distribution test. After the runner changes they took 12.8 seconds from source and 12.4 seconds with the local images. These timings exclude build, startup, migration, MCP and provider tests. These are local observations.
 
 ## Before changing the product
 
@@ -31,7 +31,7 @@ The benchmark must precede the task creation tests. It refuses a populated repos
 | --- | --- |
 | Installation | The source build served the production web bundle. Readiness checked database, schema, Redis, sandbox, worker, repository storage and artifact storage. Stopping a worker produced HTTP 503. Recovery restored 200. A disconnected web server still returned its branded HTTP 200 page, so startup now checks the rendered workspace state and test cases cover sign-in configuration. |
 | Database | Clean migration and round trip passed through `0017_source_checks`. An earlier local workspace retained its tasks after upgrade. |
-| API | Ruff and 776 tests passed in the Docker test environment. The same 776 passed using the CI job’s declared variables in a second local container. Isolated package imports also passed. A prior command failed 31 tests when local host settings leaked into test requests. The current target mounts selected source and test inputs without a network or live Compose settings. |
+| API | Ruff and 784 tests passed in the Docker test environment. The same 784 passed using the CI job’s declared variables in a second local container. Isolated package imports also passed. A prior command failed 31 tests when local host settings leaked into test requests. The current target mounts selected source and test inputs without a network or live Compose settings. |
 | Web | 80 logic tests and nine DOM tests passed, plus TypeScript and a production build. |
 | Connector | Six protocol tests passed. In isolated home directories Codex CLI 0.145.0 and Claude Code 2.1.90 discovered `task_status` and `check_results` without sending a prompt. Two real local stdio flows used the MCP SDK with a disposable workspace. Cursor and VS Code were checked at the configuration level. |
 | Dependencies | Local Python resolution for Linux x86-64 and Python 3.12, including the evaluation package, used `cryptography` 51.0.1. The resolved audit returned no known findings. Both npm lockfiles passed full audits. Local Semgrep with `p/default`, `ui_truth_guard`, release hygiene and deployment validation passed on a clean export. The scanner reported a warning for missing CodeQL evidence. Local scanner results are point-in-time evidence. A fresh release still needs the configured release checks. |
@@ -60,13 +60,13 @@ docker compose up -d --no-deps --wait api worker
 
 ### RepoPilot reviewed its own startup fix
 
-On this branch `b195149» counted the readiness entries it received. A response from an older API could omit the worker entirely and still pass. `0281bf0» checks that each required entry exists. The new test supplies a response with the worker missing and expects startup to refuse it.
+On this branch `b195149` counted the readiness entries it received. A response from an older API could omit the worker entirely and still pass. `0281bf0` checks that each required entry exists. The new test supplies a response with the worker missing and expects startup to refuse it.
 
 | Executed in the offline runner | Result |
 | --- | --- |
-| Startup helper at `b195149» and its existing tests | 2 passed |
-| Same helper with only the test changes from `0281bf0» | 1 failed, 2 passed. The expected error was never raised. |
-| Corrected helper and tests from `0281bf0» | 3 passed |
+| Startup helper at `b195149` and its existing tests | 2 passed |
+| Same helper with only the test changes from `0281bf0` | 1 failed, 2 passed. The expected error was never raised. |
+| Corrected helper and tests from `0281bf0` | 3 passed |
 
 ![The three recorded outcomes, both commits and the scope warning](assets/readme/readiness.jpg)
 
@@ -80,13 +80,19 @@ python3 scripts/repopilot.py . --base b195149 --head 0281bf0 \
   --check pytest --title "Reject a ready response without a worker check"
 ```
 
-Check the preview and add `--send» to import into a trusted local installation. Approve, run and compare the original, then the original with the changed test. This selection used three source files, two of them changed. Two package files and seven other changed paths were outside this review. For this helper the isolated test needs only the Python standard library and the runner’s pytest. The run does not cover the whole commit. The full test suite and live local deployment checks are separate. With both files reviewed, the Git preview reported that the committed checkout already matched the patch.
+Check the preview and add `--send` to import into a trusted local installation. Approve, run and compare the original, then the original with the changed test. This selection used three source files, two of them changed. Two package files and seven other changed paths were outside this review. For this helper the isolated test needs only the Python standard library and the runner’s pytest. The run does not cover the whole commit. The full test suite and live local deployment checks are separate. With both files reviewed, the Git preview reported that the committed checkout already matched the patch.
 
-**Deployment behavior.** The old deployment check used fixed ports. On an alternate port pair it reported two connection failures against unrelated addresses. The revised command passed on both selected installations. Pairing one installation's API with the other one's web app correctly failed. `make dev» picked up real API and web edits and their reversals. Test-file edits no longer reloaded the API after the development mounts were narrowed.
+**Deployment behavior.** The old deployment check used fixed ports. On an alternate port pair it reported two connection failures against unrelated addresses. The revised command passed on both selected installations. Pairing one installation's API with the other one's web app correctly failed. `make dev` picked up real API and web edits and their reversals. Test-file edits no longer reloaded the API after the development mounts were narrowed.
+
+### What happens when the runner stops?
+
+The previous idle runner exceeded a three-second stop deadline and exited with code 137. The replacement exited cleanly in 0.28 seconds in the same local check. To test interruption, a disposable Compose stack ran a pytest case with a 1.4-second delay. I confirmed the pytest process was active and issued a Docker stop with a five-second deadline. The API received one passing test, the runner exited with code zero after 1.87 seconds, and the Unix socket was removed. The stack returned to ready after restart. A longer job can outlive the stop grace period.
+
+The old probe returned success for an empty or malformed body and could disconnect before the server finished writing. The new client checks the full bounded response. After restart 120 probes succeeded with no connection errors logged. [Regression tests](../apps/api/tests/test_sandbox_stop.py) exercise both Unix socket shutdown and unhealthy HTTP 200 responses.
 
 ### Browser and public data
 
-- At desktop and phone widths, exercised draft recovery, folder selection, incomplete config warnings, task creation, isolated original and patch checks, status navigation, diff inspection, review notes, MCP setup and local handoff. Tested at 375 CSS pixels, including long file names, nested projects, selection, mixed commands and line notes. Disabling single-key shortcuts survived a reload and still allowed button navigation and Ctrl+K. The shared palette has contrast tests covering light and dark text, counts, placeholders and status badges. This is a targeted check, not an accessibility certification.
+- At desktop and phone widths, exercised draft recovery, folder selection, incomplete config warnings, task creation, isolated original and patch checks, status navigation, diff inspection, review notes, MCP setup and local handoff. Tested at 375 CSS pixels, including long file names, nested projects, selection, mixed commands and line notes. Disabling single-key shortcuts survived a reload and still allowed button navigation and Ctrl+K. The shared palette has contrast tests covering light and dark text, counts, placeholders and status badges. These were targeted checks. The final desktop reload preserved both commit IDs and all three test outcomes. An additional attempt to resize this last comparison timed out in the browser controls. The earlier narrow-viewport checks used the same web code. Physical device and assistive technology testing remain open.
 - On a public [Flask pull request](https://github.com/pallets/flask/pull/6168), GitHub returned 12 changed files. One missing text patch accounted for 429 of 500 changed lines. A second read using GitHub’s full diff recovered all 429 lines across 30 sections. Refreshing the earlier saved review preserved its test-file selection, two note records and an unrelated viewed mark. At a 375 × 811 CSS-pixel viewport, the scrollable review went from about 80,200 pixels with wrapping to about 15,860 without it. Searching `name = "httpx"` found two sections. On the second, the picker opened at new line 546. The full diff and long-line wrapping remain available. Public data can change. [Review notes](DEVELOPER_RESEARCH.md#where-should-i-start-in-a-multi-file-pull-request).
 - A separate disposable checkout had different staged and unstaged versions and a new untracked test. Adding the missing test exposed the bug. Applying the reviewed correction changed only the remaining code and preserved the Git index.
 
