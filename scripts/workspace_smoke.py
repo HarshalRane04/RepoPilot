@@ -75,27 +75,37 @@ def verify_page(api: int, page: bytes) -> bool:
         # This local endpoint only builds the authorization URL. Never follow
         # it or send the nonce, cookies or other credentials outside this check.
         login = call(api, "/auth/github/login")
-        if login.get("status") != "configured" or not login.get("authorize_url"):
+        if not isinstance(login, dict) or login.get("status") != "configured" or not login.get("authorize_url"):
             raise ValueError("Sign-in is required but GitHub OAuth is missing. Check the local environment or configure OAuth.")
         return False
     require(html.state == "loaded", "The web app could not load the workspace. Check INTERNAL_API_URL and web logs.")
     return True
 
 
+def verify_services(api: int) -> int:
+    """A generic HTTP 200 or a partial response from an older API is insufficient."""
+    readiness = call(api, "/ready", expected=(200, 503), timeout=8)
+    checks = readiness.get("checks") if isinstance(readiness, dict) else None
+    require(isinstance(checks, dict), "The API did not return a readiness report. Check the API port.")
+    if checks.get("worker") == "version mismatch":
+        raise ValueError("The API and worker use different plan formats. Restart both from the same release.")
+    required = ("database", "schema", "redis", "worker", "sandbox", "repository_storage", "artifact_storage")
+    failed = [name for name in required if checks.get(name) != "ok"]
+    require(not failed, f"Check {', '.join(failed)}.")
+    require(readiness.get("status") == "ready" and all(state == "ok" for state in checks.values()),
+            "The API reports additional checks that are not ready.")
+    return len(checks)
+
+
 def startup(api: int, web: int, deadline: float) -> None:
     reason = "No response."
     while time.monotonic() < deadline:
         try:
-            readiness = call(api, "/ready", expected=(200, 503), timeout=8)
-            checks = readiness["checks"]
-            if checks.get("worker") == "version mismatch":
-                raise ValueError("The API and worker use different plan formats. Restart both from the same release.")
-            failed = [k for k, state in checks.items() if state != "ok"]
-            require(not failed and readiness["status"] == "ready", f"Check {', '.join(failed)}.")
+            count = verify_services(api)
             page = call(web, "/", raw=True)
             loaded = verify_page(api, page)
             status = "Workspace loaded." if loaded else "Sign-in required. OAuth is configured."
-            print(f"RepoPilot ready. {len(checks)} service checks passed. {status}")
+            print(f"RepoPilot ready. {count} service checks passed. {status}")
             print(f"Workspace    http://localhost:{web}/")
             print(f"Readiness    http://localhost:{api}/ready")
             print(f"API docs     http://localhost:{api}/docs")

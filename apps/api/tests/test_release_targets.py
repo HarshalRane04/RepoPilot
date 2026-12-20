@@ -88,6 +88,8 @@ def test_deployment_smoke_strict_checks_runtime_without_allow_flags() -> None:
 
     assert "scripts/deployment_validate.py" in body
     assert "--check-runtime" in body
+    assert "$(COMPOSE) port api 8000" in body
+    assert "$(COMPOSE) port web 3000" in body
     assert_no_allow_flags(body)
 
 

@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 from scripts import workspace_smoke as smoke
@@ -30,3 +32,18 @@ def test_sign_in_requires_a_configured_endpoint_without_following_the_link(monke
         smoke.verify_page(8021, page("signin"))
     result.update(status="configured", authorize_url="https://github.com/login/oauth/authorize")
     assert smoke.verify_page(8021, page("signin")) is False
+
+
+def test_startup_rejects_ready_response_without_a_worker_check(monkeypatch):
+    def call(port, path, **kwargs):
+        if path == "/ready":
+            # An older API advertised readiness even if its worker had exited.
+            keys = ("database", "schema", "redis", "sandbox", "repository_storage", "artifact_storage")
+            return {"status": "ready", "checks": dict.fromkeys(keys, "ok")}
+        return page()
+
+    clock = iter((0, 2))
+    monkeypatch.setattr(smoke, "time", SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda _: None))
+    monkeypatch.setattr(smoke, "call", call)
+    with pytest.raises(RuntimeError, match="worker"):
+        smoke.startup(8021, 3010, deadline=1)

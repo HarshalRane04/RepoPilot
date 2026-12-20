@@ -34,7 +34,7 @@ make ghcr-start-local
 
 The GHCR Compose file pulls `ghcr.io/harshalrane04/repopilot-api`, `ghcr.io/harshalrane04/repopilot-web`, and `ghcr.io/harshalrane04/repopilot-sandbox` without source bind mounts or development server commands. For immutable production rollouts, set `REPOPILOT_API_IMAGE`, `REPOPILOT_WEB_IMAGE`, and `REPOPILOT_SANDBOX_IMAGE` to digest-pinned references from the release image evidence artifact.
 
-Health checks:
+Check the default installation with these commands.
 
 ```bash
 curl http://localhost:8000/health
@@ -46,6 +46,8 @@ make security-scanner-snapshot
 make deployment-validate
 make deployment-smoke
 ```
+
+The deployment smoke targets resolve the API and web ports from the current Compose project. They require the worker and all other readiness checks, then confirm that the web app loaded the workspace or can start configured sign-in. Use `make deployment-smoke-strict` for a failing exit code on an unhealthy installation. Without Compose you can check the local ports directly, for example `python3 scripts/deployment_validate.py --check-runtime --api 8012 --web 3012`. Neither path completes a browser login or tests a remote proxy.
 
 ## Single-VM Deployment
 
