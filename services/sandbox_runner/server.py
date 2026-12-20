@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from http.client import HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -39,11 +40,23 @@ SECRET_PATTERNS = (
 
 
 class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+    # Stop accepting work on SIGTERM. server_close waits for accepted checks
+    # within the container's remaining stop grace period.
+    daemon_threads = False
+    timeout = 0.25
+    stopping = False
+
+    def stop(self, _signum, _frame) -> None:
+        # shutdown() would deadlock when called on the serving thread.
+        self.stopping = True
+
+    def verify_request(self, request, client_address) -> bool:
+        return not self.stopping
 
 
 class SandboxRequestHandler(BaseHTTPRequestHandler):
     server_version = "RepoPilotSandbox/1"
+    timeout = 5  # Bound incomplete request reads. Command runtimes have a separate limit.
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path != "/health":
@@ -317,9 +330,16 @@ def healthcheck() -> int:
             client.settimeout(2)
             client.connect(str(SOCKET_PATH))
             client.sendall(request)
-            response = client.recv(256)
-        return 0 if b" 200 " in response.splitlines()[0] else 1
-    except OSError:
+            # Headers and body can arrive separately. Closing after the first
+            # recv reported success on malformed responses and broke the writer.
+            with HTTPResponse(client) as response:
+                response.begin()
+                if response.length is None or not 0 < response.length <= 1024:
+                    return 1
+                payload = json.loads(response.read())
+                ok = response.status == 200 and isinstance(payload, dict) and payload.get("status") == "ok"
+                return 0 if ok else 1
+    except (HTTPException, OSError, ValueError):
         return 1
 
 
@@ -332,11 +352,14 @@ def serve() -> None:
             raise SystemExit(f"Refusing to replace non-socket path: {SOCKET_PATH}")
         SOCKET_PATH.unlink()
     server = ThreadingUnixHTTPServer(str(SOCKET_PATH), SandboxRequestHandler)
-    SOCKET_PATH.chmod(0o660)
+    before = signal.signal(signal.SIGTERM, server.stop)
     try:
-        server.serve_forever(poll_interval=0.25)
+        SOCKET_PATH.chmod(0o660)
+        while not server.stopping:
+            server.handle_request()
     finally:
         server.server_close()
+        signal.signal(signal.SIGTERM, before)
         if SOCKET_PATH.is_socket():
             SOCKET_PATH.unlink()
 

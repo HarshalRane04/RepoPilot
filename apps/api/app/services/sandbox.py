@@ -143,7 +143,9 @@ class SandboxRunner:
             if response.status_code != 200:
                 return False, f"Sandbox runner health returned HTTP {response.status_code}."
             payload = response.json()
-            return payload.get("status") == "ok", f"runner={payload.get('status', 'unknown')}"
+            if not isinstance(payload, dict) or payload.get("status") != "ok":
+                return False, "The sandbox did not report a healthy status."
+            return True, "runner=ok"
         except (httpx.HTTPError, OSError, ValueError) as exc:
             return False, f"Sandbox runner is unreachable: {exc.__class__.__name__}."
 

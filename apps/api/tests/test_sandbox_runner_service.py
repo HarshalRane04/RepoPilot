@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
 from repopilot_contracts import SandboxCommandRequest
 
 from app.core.config import settings
@@ -210,6 +211,20 @@ class FakeRunnerClient:
     def post(self, path: str, *, headers: dict[str, str], json: dict[str, object]):
         self.request = {"path": path, "headers": headers, "json": json}
         return SimpleNamespace(status_code=200, json=lambda: self.response_payload)
+
+
+def test_api_runner_health_requires_a_healthy_result_without_echoing_response_data(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "sandbox_runner_token", uuid4().hex)
+    responses = iter([[], {"status": "restricted information"}, {"status": "ok"}])
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=next(responses)))
+    runner = sandbox_service.SandboxRunner(backend="remote")
+    monkeypatch.setattr(runner, "_remote_client", lambda **kwargs: httpx.Client(
+        transport=transport, base_url="http://sandbox-runner",
+    ))
+    for _ in range(2):
+        healthy, detail = runner.healthcheck()
+        assert not healthy and "restricted information" not in detail
+    assert runner.healthcheck()[0]
 
 
 def test_api_remote_backend_sends_bounded_run_request(monkeypatch, tmp_path: Path) -> None:
