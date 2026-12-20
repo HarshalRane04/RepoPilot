@@ -3,6 +3,7 @@ import { useState } from "react";
 import { ArrowRight, Box, ChevronRight, FileCode2, FolderGit2, Github, Plus, RefreshCw, Search, SearchCode, Upload } from "lucide-react";
 import type { RepositoryResponse, SourceContext, SourceFile } from "../lib/api";
 import { post, publicApiBaseUrl, request } from "../lib/http";
+import { draftLink } from "./lib/drafts";
 import { connectedCommand } from "./lib/handoff";
 import { useAction, useClock, useQueue, useResource, useWorkspace } from "./data";
 import { can, canPlan, formatDate, go, linkToTask, repositoryName } from "./lib/workspace";
@@ -124,7 +125,7 @@ function Repository({ id }: { id: string }) {
       {repo.acquirable && ready && data.runtime.environment === "local" && data.user.role === "owner" &&
         !data.user.github_user_id && <Button icon={FolderGit2} disabled={acquisition.pending}
           onClick={() => review(true)}>Review checkout</Button>}
-      {ready && canWrite && <a className="btn primary" href={`#new-task?repo=${repo.id}`}><Plus size={15} />New task</a>}
+      {ready && canWrite && <a className="btn primary" href={draftLink(repo.id)}><Plus size={15} />New task</a>}
     </>} />
     <div className="repo-info">
       <SourceLabel repo={repo} /><IndexStatus repo={repo} />

@@ -8,7 +8,7 @@ import {
   checkLink, checkRequest, evidenceText, fromPullHead, gaps, linkedTasks, sameChecks,
   type Check, type CheckComparison, type CheckEvidence,
 } from "../lib/check-comparison";
-import { copyRequest, draftKey, hasDraft, loadDraft } from "../lib/drafts";
+import { copyRequest, draftKey, draftLink, hasDraft, loadDraft } from "../lib/drafts";
 import { checks } from "../lib/import";
 import { snapshotCommand } from "../lib/handoff";
 import { pullStatus, snapshotChecks, type PullDetail } from "../lib/pulls";
@@ -135,7 +135,7 @@ function CheckDraft({ pull, check, evidence, close }: {
     const copied = copyRequest(key, request);
     if (!copied.ok) return notify(copied.reason, "warning");
     close();
-    go("#new-task?repo=" + encodeURIComponent(repo.id));
+    go(draftLink(repo.id));
   }
   return <Dialog title="Draft a task from this check" close={close} className="check-task">
     <p>Review the draft in this tab before creating a task. It includes the PR link and check details.
@@ -171,7 +171,7 @@ function CheckDraft({ pull, check, evidence, close }: {
         Choose a command only if it covers this failure. Nothing runs when you open the draft.</small>
     </label>}
     {repo && !!repo.omitted_config_count && <Notice tone="warning">The selection excludes {repo.omitted_config_count} configuration files. Check the test scope.</Notice>}
-    {occupied && <Notice tone="warning" action={<a className="btn" href={`#new-task?repo=${repoId}`}>Open draft</a>}>
+    {repo && occupied && <Notice tone="warning" action={<a className="btn" href={draftLink(repo.id)}>Open draft</a>}>
       This tab already has a draft for that snapshot.
     </Notice>}
     <ErrorBox error={action.error} />

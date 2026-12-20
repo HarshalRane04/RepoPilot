@@ -438,6 +438,8 @@ test("PR checks compare on demand, preserve the exact check and protect an exist
     picker.dispatchEvent(new window.Event("change", { bubbles: true }));
   });
   assert.match(main.textContent!, /already has a draft/);
+  const existing = Array.from(main.querySelectorAll("a")).find(a => a.textContent === "Open draft");
+  assert.equal(existing?.getAttribute("href"), "#new-task?repo=copy");
   assert.match(main.textContent!, /no detected tests/);
   const command = main.querySelector<HTMLSelectElement>("dialog label select")!;
   assert.equal(command.selectedOptions[0].textContent, "Investigate first");

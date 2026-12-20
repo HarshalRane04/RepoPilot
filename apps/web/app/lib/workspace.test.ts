@@ -3,7 +3,7 @@ import test from "node:test";
 import type { IssueResponse, Patch, RepositoryResponse, Review, RunEvent, Task, Timeline } from "../../lib/api.ts";
 import { ApiError, problem, request } from "../../lib/http.ts";
 import { eventLabel, eventStatus, groupEvents, reportedCost, tokenCounts } from "./activity.ts";
-import { clearOpenedPull, copyRequest, deriveTitle, draftKey, emptyDraft, loadDraft, saveDraft } from "./drafts.ts";
+import { clearOpenedPull, copyRequest, deriveTitle, draftKey, draftLink, emptyDraft, loadDraft, saveDraft } from "./drafts.ts";
 import { reportCandidate, reportSource, mergeReport } from "./reports.ts";
 import { parseProject, readSelection, supportedPath } from "./import.ts";
 import { statusUpdate } from "./status-update.ts";
@@ -25,6 +25,24 @@ function withStorage(run: () => void) {
     else Reflect.deleteProperty(globalThis, "sessionStorage");
   }
 }
+
+test("draft links preserve a single repository ID across query and fragment delimiters", () => {
+  const id = "feature#12&attach=slack?fix=a + b";
+  const route = currentRoute(draftLink(id));
+  assert.equal(route.view, "new-task");
+  assert.deepEqual([...route.params], [["repo", id]]);
+  assert.equal(draftLink("copy"), "#new-task?repo=copy");
+});
+
+test("only a Slack host keeps validated reply identifiers when saving a link", () => {
+  const path = "https://github.com/sample.slack.com/project/issues/10";
+  assert.equal(reportCandidate(path + "?cid=C12345678&thread_ts=1584210000.000001"), path);
+  const slack = "https://team.slack.com/archives/C12345678/p1584210000520100";
+  assert.equal(reportCandidate(slack.replace("team.slack.com", "xn--.slack.com")), "");
+  assert.equal(reportCandidate(slack + "#fragment?cid=C12345678"), slack);
+  assert.equal(reportCandidate(slack + "?thread_ts=OTHER&cid=PRIVATE"), slack + "?thread_ts=invalid&cid=invalid");
+  assert.equal(reportCandidate(slack + "?thread_ts=1584210000.000001#ignored"), slack + "?thread_ts=1584210000.000001");
+});
 
 test("report links survive empty drafts, drop tracking, and cannot create script links", () => withStorage(() => {
   const key = draftKey("p", "repo");

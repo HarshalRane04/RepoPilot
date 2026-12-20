@@ -5,6 +5,10 @@ import { pullFromInput } from "./pulls.ts";
 export type Draft = { title: string; prompt: string; requestId: string; referenceUrl?: string };
 export const emptyDraft = (): Draft => ({ title: "", prompt: "", requestId: crypto.randomUUID() });
 export const hasDraft = (draft: Draft) => !!(draft.title || draft.prompt || draft.referenceUrl);
+export function draftLink(repositoryId: string): string {
+  return "#new-task?repo=" + encodeURIComponent(repositoryId);
+}
+
 export function draftKey(username: string, repo: string) {
   return `pilot.draft.${encodeURIComponent(username)}.${repo || "unassigned"}`;
 }

@@ -58,13 +58,20 @@ export function mergeReport(draft: Draft, url: string, excerpt?: Pick<Report, "t
 // autosave except the timestamp used to identify a Slack reply.
 export function reportCandidate(value: string): string {
   const text = value.trim();
-  if (!/^https:\/\/(?:linear\.app\/[^/]+\/issue\/|[\w-]+\.slack\.com\/archives\/|github\.com\/[^/]+\/[^/]+\/issues\/|[\w-]+\.atlassian\.net\/browse\/|gitlab\.com\/\S+\/-\/(?:issues|work_items)\/|(?:[\w-]+\.)?sentry\.io\/(?:organizations\/[\w-]+\/)?issues\/)\S+$/i.test(text)) return "";
+  const slack = /^https:\/\/[a-z0-9][a-z0-9-]{0,62}\.slack\.com\/archives\/\S+$/i.test(text);
+  if (!slack && !/^https:\/\/(?:linear\.app\/[^/]+\/issue\/|github\.com\/[^/]+\/[^/]+\/issues\/|[\w-]+\.atlassian\.net\/browse\/|gitlab\.com\/\S+\/-\/(?:issues|work_items)\/|(?:[\w-]+\.)?sentry\.io\/(?:organizations\/[\w-]+\/)?issues\/)\S+$/i.test(text)) return "";
   const path = text.split(/[?#]/)[0];
-  if (!path.includes(".slack.com/")) return path;
-  const params = new URLSearchParams(text.split("#")[0].split("?")[1] || "");
+  if (!slack) return path;
+  let params: URLSearchParams;
+  try {
+    params = new URL(text).searchParams;
+  } catch {
+    return "";
+  }
   const selected = new URLSearchParams();
-  for (const key of ["thread_ts", "cid"]) {
-    for (const field of params.getAll(key)) selected.append(key, /^[A-Z0-9.]+$/.test(field) ? field : "invalid");
+  // Keep malformed identifiers visibly invalid so a reply cannot become a different message.
+  for (const [key, pattern] of [["thread_ts", /^[1-9]\d{9}\.\d{6}$/], ["cid", /^[CG][A-Z0-9]{7,23}$/]] as const) {
+    for (const field of params.getAll(key)) selected.append(key, pattern.test(field) ? field : "invalid");
   }
   return path + (selected.size ? "?" + selected : "");
 }

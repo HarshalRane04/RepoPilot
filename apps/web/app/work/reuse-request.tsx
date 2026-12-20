@@ -2,7 +2,7 @@ import { useState } from "react";
 import { CopyPlus, RefreshCw } from "lucide-react";
 import { Button, Dialog, ErrorBox, Notice } from "../components/ui";
 import { useAction, useWorkspace } from "../data";
-import { copyRequest, draftKey, hasDraft, loadDraft } from "../lib/drafts";
+import { copyRequest, draftKey, draftLink, hasDraft, loadDraft } from "../lib/drafts";
 import { canPlan, go, repositoryFor, repositoryName } from "../lib/workspace";
 import { useDesk } from "./desk";
 
@@ -27,7 +27,7 @@ export function ReuseRequest({ label = "Reuse request" }: { label?: string }) {
     const result = copyRequest(draftKey(data.user.username, selected.id), issue);
     if (!result.ok) return notify(result.reason, "warning");
     close();
-    go("new-task?repo=" + encodeURIComponent(selected.id));
+    go(draftLink(selected.id));
     notify("Request copied. Confirm the target and checks before creating the new task.");
   }
   return <>
@@ -55,7 +55,7 @@ export function ReuseRequest({ label = "Reuse request" }: { label?: string }) {
         {selected.git_links && ` · ${Object.keys(selected.git_links).length} read-only helpers`}
         {!!selected.omitted_config_count && ` · ${selected.omitted_config_count} config files excluded`}
       </div>}
-      {occupied && <Notice tone="warning" action={<a className="btn" href={`#new-task?repo=${target}`}>Open draft</a>}>
+      {selected && occupied && <Notice tone="warning" action={<a className="btn" href={draftLink(selected.id)}>Open draft</a>}>
         This snapshot already has a draft in this tab. Finish it or choose a different snapshot.
       </Notice>}
       <ErrorBox error={action.error} retry={() => void action.run(() => refresh())} />

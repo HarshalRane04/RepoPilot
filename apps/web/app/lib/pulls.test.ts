@@ -90,7 +90,7 @@ test("check drafts include the failed step and both dates without PR notes, diff
   assert.match(evidence, /2026-12-20/);
   assert.match(evidence, /2026-07-21/);
   assert.match(evidence, /Run tests/);
-  assert.ok(evidence.includes("https://github.com/example/core/actions/runs/44/job/23"));
+  assert.equal(evidence.split("\n").at(-1), "https://github.com/example/core/actions/runs/44/job/23");
   const request = checkRequest(row, check, check);
   assert.ok(request.body_text.includes(evidence));
   assert.match(request.body_text, /check should pass/);
