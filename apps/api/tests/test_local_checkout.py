@@ -1,5 +1,6 @@
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -19,6 +20,25 @@ def checkout(root: Path):
     run_git(root, "init", "--initial-branch=main")
     run_git(root, "add", ".")
     run_git(root, "commit", "-m", "base")
+
+
+@pytest.mark.parametrize(("body", "guidance"), [
+    (b'{"detail":"Choose a base revision."}', "Choose a base revision."),
+    (b"[]", "Check local mode"),
+    (b'{"detail":', "Check local mode"),
+    (b'{"detail":"invalid\\nmessage"}', "Check local mode"),
+])
+def test_refused_import_preserves_status_and_falls_back_on_invalid_detail(monkeypatch, body, guidance):
+    connection = Mock()
+    response = connection.getresponse.return_value
+    response.status = 422
+    response.read.return_value = body
+    monkeypatch.setattr(repopilot.http.client, "HTTPConnection", Mock(return_value=connection))
+    with pytest.raises(ValueError) as error:
+        repopilot.send({}, port=8000)
+    assert str(error.value).startswith(f"Import refused (HTTP 422). {guidance}")
+    response.read.assert_called_once_with(2048)
+    connection.close.assert_called_once()
 
 
 def test_commit_snapshot_reads_pr_tip_without_touching_another_branch_or_worktree(tmp_path, capsys):

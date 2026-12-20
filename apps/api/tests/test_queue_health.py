@@ -1,4 +1,5 @@
 import asyncio
+from unittest.mock import Mock
 
 from app.services import queue_health
 
@@ -13,8 +14,7 @@ def test_broker_transport_can_load_the_installed_redis_client() -> None:
 
 def test_worker_probe_requires_compatible_plan_and_does_not_expose_exceptions(monkeypatch) -> None:
     monkeypatch.setattr(queue_health.settings, "enable_queue_dispatch", True)
-    monkeypatch.setattr(queue_health, "_last_check", 0.0)
-    monkeypatch.setattr(queue_health, "_last_status", "unavailable")
+    monkeypatch.setattr(queue_health, "_probe_cache", queue_health._WorkerProbe())
     for result, expected in [
         ([], "unavailable"),
         ([{"worker": {"error": "unknown command"}}], "version mismatch"),
@@ -22,18 +22,33 @@ def test_worker_probe_requires_compatible_plan_and_does_not_expose_exceptions(mo
         ([{"worker": {"format": "old"}}], "version mismatch"),
         ([{"worker": {"format": queue_health.PLAN_FORMAT}}], "ok"),
     ]:
-        monkeypatch.setattr(queue_health, "_last_check", 0.0)
+        queue_health._probe_cache.expires_at = 0.0
         monkeypatch.setattr(queue_health.celery_app.control, "broadcast", lambda *args, result=result, **_: result)
         assert asyncio.run(queue_health.worker_status()) == expected
 
     def fail(*args, **_):
         raise OSError("broker credential")
 
-    monkeypatch.setattr(queue_health, "_last_check", 0.0)
+    queue_health._probe_cache.expires_at = 0.0
     monkeypatch.setattr(queue_health.celery_app.control, "broadcast", fail)
     assert asyncio.run(queue_health.worker_status()) == "unavailable"
     monkeypatch.setattr(queue_health.settings, "enable_queue_dispatch", False)
     assert asyncio.run(queue_health.worker_status()) == "disabled"
+
+
+def test_worker_probe_reuses_fresh_results_then_detects_a_stopped_worker(monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(queue_health, "monotonic", lambda: now)
+    monkeypatch.setattr(queue_health, "_probe_cache", queue_health._WorkerProbe())
+    broadcast = Mock(side_effect=[[{"worker": {"format": queue_health.PLAN_FORMAT}}], []])
+    monkeypatch.setattr(queue_health.celery_app.control, "broadcast", broadcast)
+    assert queue_health._probe_worker() == "ok"
+    now = 2.99
+    assert queue_health._probe_worker() == "ok"
+    broadcast.assert_called_once()
+    now = 3.0
+    assert queue_health._probe_worker() == "unavailable"
+    assert broadcast.call_count == 2
 
 
 def test_plan_format_attached_only_to_plan_jobs():

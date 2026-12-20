@@ -94,10 +94,11 @@ def workspace_snapshot(workspace: Path) -> dict[str, dict[str, str]]:
             entry["sha256"] = hashlib.sha256(data).hexdigest()
             try:
                 content = data.decode("utf-8")
-                if "\x00" not in content and len(data) <= MAX_READ_BYTES:
-                    entry["content"] = content
             except UnicodeDecodeError:
-                pass
+                # Keep the exact digest and mode even when the file is binary.
+                content = None
+            if content is not None and "\x00" not in content and len(data) <= MAX_READ_BYTES:
+                entry["content"] = content
         else:
             with path.open("rb") as source:
                 entry["sha256"] = hashlib.file_digest(source, "sha256").hexdigest()

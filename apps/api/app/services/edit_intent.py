@@ -27,19 +27,25 @@ def document_section_note(
         return None
 
     normalized = " ".join(instructions.split())
-    match = re.search(
-        r"\bin\s+the\s+(?P<section>[^.,]+?)\s+section,\s*"
-        r"add\s+(?:a\s+)?(?:concise\s+)?note\s+that\s+(?P<note>.+?)"
-        r"(?=\.\s+(?:do\s+not|validate|only|run)\b|$)",
+    # Whitespace is already normalized. Search each clause once and keep
+    # following instructions separate from the text inserted in the document.
+    for clause in re.finditer(
+        r"(?:^|[.,])(?P<lead>[^.,]*) section, ?add (?:a )?(?:concise )?note that ",
         normalized,
         flags=re.IGNORECASE,
-    )
-    if match is None:
+    ):
+        match = re.search(r"\bin the (.+)", clause["lead"], flags=re.IGNORECASE)
+        if match:
+            break
+    else:
         return None
-    section = match.group("section").strip()
-    note = match.group("note").strip().rstrip(".") + "."
+    section = match[1].strip()
+    note = re.split(
+        r"\. (?:do not|validate|only|run)\b", normalized[clause.end():], maxsplit=1, flags=re.IGNORECASE,
+    )[0].strip().rstrip(".")
     if not section or not note:
         return None
+    note += "."
 
     for snippet in snippets:
         path = str(snippet.get("path") or "")

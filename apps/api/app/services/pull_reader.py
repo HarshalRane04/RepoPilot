@@ -13,7 +13,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from app.services.pull_diff import candidate, matching_patches
+from app.services.pull_diff import RemoteFile, candidate, matching_patches
 from app.services.security_envelope import clean_remote_text, redact_text, stable_json_hash
 
 MAX_FILES = 300
@@ -80,16 +80,6 @@ class PullInfo(BaseModel):
     @property
     def revision(self) -> tuple:
         return self.head.sha, self.base.sha, self.changed_files, self.additions, self.deletions
-
-
-class RemoteFile(BaseModel):
-    filename: str = Field(min_length=1, max_length=2048)
-    previous_filename: str | None = Field(default=None, max_length=2048)
-    sha: str | None = None
-    patch: str | None = None
-    status: str
-    additions: int = Field(ge=0)
-    deletions: int = Field(ge=0)
 
 
 file_page = TypeAdapter(list[RemoteFile])

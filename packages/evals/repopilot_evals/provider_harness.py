@@ -65,7 +65,6 @@ class ProviderChatClient:
                 # validated_provider_url rejects non-HTTPS schemes, credentials, fragments, and missing hosts.
                 with urllib.request.urlopen(request, timeout=timeout_seconds) as response:  # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
                     payload = json.loads(response.read().decode("utf-8"))
-                break
             except urllib.error.HTTPError as exc:
                 body = exc.read().decode("utf-8", errors="replace")
                 if exc.code in {408, 409, 425, 429, 500, 502, 503, 504} and attempt < self.max_retries:
@@ -79,10 +78,11 @@ class ProviderChatClient:
                     time.sleep(_retry_delay_seconds(None, attempt, self.retry_backoff_seconds))
                     continue
                 raise RuntimeError(f"{self.provider} request failed: {exc.reason}") from exc
-        content = extract_completion_content(provider_id=self.provider, payload=payload)
-        if not content:
-            raise RuntimeError(f"{self.provider} response did not include a message content string.")
-        return parse_json_object(content)
+            content = extract_completion_content(provider_id=self.provider, payload=payload)
+            if not content:
+                raise RuntimeError(f"{self.provider} response did not include a message content string.")
+            return parse_json_object(content)
+        raise RuntimeError("The provider request had no attempts.")
 
 
 OpenAICompatibleChatClient = ProviderChatClient

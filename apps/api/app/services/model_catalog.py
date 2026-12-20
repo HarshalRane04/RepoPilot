@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
+import secrets
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
-from hashlib import sha256
 from time import monotonic
 from typing import Any
 from urllib.parse import urlparse
@@ -25,6 +26,8 @@ from app.services.url_safety import provider_base_url as safe_provider_base_url
 OPENROUTER_PROVIDER_ID = "openrouter"
 DYNAMIC_MODEL_CACHE_TTL_SECONDS = 300
 
+# Credential tags are meaningful only inside this process and its in-memory cache.
+_CACHE_SCOPE_KEY = secrets.token_bytes(32)
 _provider_locks = {provider.id: asyncio.Lock() for provider in MODEL_PROVIDERS}
 _dynamic_model_cache: dict[tuple[str, str, str], dict[str, object]] = {}
 
@@ -125,7 +128,7 @@ async def get_dynamic_models_for_provider(
         return [], None, f"{exc.__class__.__name__}: {exc}"
     # Model visibility can change with the account. Never use another key's
     # discovery results, or retain the API key itself as cache metadata.
-    scope = sha256(api_key.encode()).hexdigest() if api_key else ""
+    scope = hmac.digest(_CACHE_SCOPE_KEY, api_key.encode(), "sha256").hex() if api_key else ""
     cache_key = (provider.id, scope, resolved_base_url)
     now = monotonic()
     cached = _dynamic_model_cache.get(cache_key)

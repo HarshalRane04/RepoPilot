@@ -22,6 +22,14 @@ from app.services.source_identity import current_index, source_identity
 from app.services.validation import normalize_command, project_directory
 
 
+class OriginalCheckBlocked(ValueError):
+    """A known check precondition with guidance written for the workspace user."""
+
+    def __init__(self, guidance: str):
+        self.guidance = guidance
+        super().__init__(guidance)
+
+
 def check_key(plan: Plan, snapshot: str, directory: str, command: str) -> str:
     # The patch and plan version may change, but no input to this check can.
     return stable_json_hash({
@@ -33,27 +41,27 @@ def check_key(plan: Plan, snapshot: str, directory: str, command: str) -> str:
 def selected_command(plan: Plan) -> str:
     data = plan.plan_json
     if plan.approval_status != "waiting" or not data.get("execution_blocker") or data.get("proposal"):
-        raise ValueError("Choose a waiting plan that needs edits.")
+        raise OriginalCheckBlocked("Choose a waiting plan that needs edits.")
     commands = data.get("commands_to_run") or []
     if len(commands) != 1 or commands[0] not in get_args(ReviewCommand):
-        raise ValueError("Choose one supported test, lint or type check in the plan.")
+        raise OriginalCheckBlocked("Choose one supported test, lint or type check in the plan.")
     decision = PolicyEngine().evaluate_plan(implementation_plan_from_db(plan))
     if data.get("policy_decision", {}).get("decision") != "allow" or decision.decision.value != "allow":
-        raise ValueError("This plan needs policy review.")
+        raise OriginalCheckBlocked("This plan needs policy review.")
     return normalize_command(commands[0])
 
 
 async def _original(db: AsyncSession, plan: Plan, run: AgentRun, *, verify: bool) -> tuple[Inputs, str]:
     if reason := local_project_blocker(effective_settings(settings)):
-        raise ValueError(reason)
+        raise OriginalCheckBlocked(reason)
     if not run or run.plan_id != plan.id or run.issue_id != plan.issue_id or run.state != "WAIT_FOR_APPROVAL":
-        raise ValueError("Refresh this task to check the current plan.")
+        raise OriginalCheckBlocked("Refresh this task to check the current plan.")
     command = selected_command(plan)
     issue = await db.get(Issue, plan.issue_id)
     index = await current_index(db, issue.repository_id) if issue else None
     snapshot = index and index.metadata_json.get("snapshot_sha256")
     if not snapshot or plan.plan_json.get("source") != source_identity(index):
-        raise ValueError("The original snapshot changed. Refresh the plan.")
+        raise OriginalCheckBlocked("The original snapshot changed. Refresh the plan.")
     directory = plan.plan_json.get("working_directory")
     files = {}
     if verify or not directory:
@@ -61,7 +69,7 @@ async def _original(db: AsyncSession, plan: Plan, run: AgentRun, *, verify: bool
         paths = plan.plan_json.get("files_to_modify", []) + plan.plan_json.get("tests_to_add", [])
         actual = project_directory(paths, files.__contains__)
         if directory and directory != actual:
-            raise ValueError("The check directory changed. Refresh the plan.")
+            raise OriginalCheckBlocked("The check directory changed. Refresh the plan.")
         directory = actual
     return Inputs(files, snapshot, directory, command, None, run.id), check_key(plan, snapshot, directory, command)
 
@@ -70,14 +78,14 @@ async def verified_source(db: AsyncSession, record: SourceCheck) -> Inputs:
     # Only the API receives local authentication headers. The worker checks
     # the identity persisted by that authenticated request.
     if settings.dev_auth_username != record.actor or settings.dev_auth_role != "owner":
-        raise ValueError("The local owner changed.")
+        raise OriginalCheckBlocked("The local owner changed.")
     run = await db.get(AgentRun, record.run_id)
     plan = await db.get(Plan, run.plan_id) if run and run.plan_id else None
     if not plan:
-        raise ValueError("The original plan is missing.")
+        raise OriginalCheckBlocked("The original plan is missing.")
     inputs, key = await _original(db, plan, run, verify=True)
     if key != record.scope_hash:
-        raise ValueError("Check inputs no longer match the requested command.")
+        raise OriginalCheckBlocked("Check inputs no longer match the requested command.")
     return inputs
 
 
@@ -132,7 +140,7 @@ async def original_check(
                           .order_by(AgentRun.started_at.desc(), AgentRun.id.desc()).limit(1))
     inputs, key = await _original(db, plan, run, verify=bool(confirm))
     if confirm and confirm != key:
-        raise ValueError("The command or original files changed. Check the current plan before trying again.")
+        raise OriginalCheckBlocked("The command or original files changed. Check the current plan before trying again.")
     row = await db.get(SourceCheck, key, with_for_update=bool(confirm))
     response = {
         "available": True, "scope_hash": key, "command": inputs.command, "working_directory": inputs.directory,
@@ -141,7 +149,7 @@ async def original_check(
     if not confirm or (row and response["result"]["status"] not in {"blocked", "interrupted"}):
         return response, None
     if reason := dispatch_blocker(await worker_status()):
-        raise ValueError(reason)
+        raise OriginalCheckBlocked(reason)
     if not row:
         row = SourceCheck(scope_hash=key)
         db.add(row)

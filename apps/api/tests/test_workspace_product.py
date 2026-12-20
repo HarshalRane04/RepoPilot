@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
 from repopilot_contracts import SandboxCommandRequest, SandboxCommandResult, ValidationStatus
 
+from app.api.routes import prompts
 from app.api.routes.prompts import PromptSubmitRequest
 from app.api.routes.repos import _canonicalize_repository_responses
 from app.core.config import settings
 from app.db.models import Issue, Plan, RepositoryIndex
+from app.services.auth import CurrentUser
 from app.services.change_review import package_preview, preview_change
+from app.services.model_gateway import ModelProviderError
 from app.services.local_projects import (
     SAMPLE_FILES, SAMPLE_PROMPT, ImportProject, SourceFile, local_project_blocker, read_plan_snapshot, read_snapshot, validate_files,
 )
@@ -35,6 +41,31 @@ def test_prompt_rejects_whitespace_and_malformed_repository_ids():
     ]:
         with pytest.raises(ValidationError):
             PromptSubmitRequest.model_validate(fields)
+
+
+@pytest.mark.parametrize(("failure", "hint"), [(ModelProviderError, "provider settings"), (ValueError, "snapshot")])
+def test_failed_auto_planning_keeps_the_saved_task_and_hides_exception_details(monkeypatch, failure, hint):
+    repo = SimpleNamespace(id=uuid4())
+    request = PromptSubmitRequest(repository_id=repo.id, title="Fix pagination", prompt=SAMPLE_PROMPT, auto_plan=True)
+    issue = Issue(id=uuid4(), title=request.title, number=-1, status="agent_ready")
+    run = SimpleNamespace(id=uuid4(), state="PLAN")
+    db = AsyncMock()
+    monkeypatch.setattr(prompts, "require_repository_access", AsyncMock(return_value=repo))
+    monkeypatch.setattr(prompts, "current_index", AsyncMock())
+    monkeypatch.setattr(prompts, "require_indexed_source", lambda _: None)
+    monkeypatch.setattr(prompts, "create_task", AsyncMock(return_value=(issue, True)))
+    monkeypatch.setattr(prompts, "triage_task", AsyncMock(return_value=(run, {})))
+
+    async def fail_planning(*args, **kwargs):
+        db.commit.assert_awaited_once()
+        raise failure("private diagnostic")
+
+    monkeypatch.setattr(PlanningService, "generate_plan", fail_planning)
+    result = asyncio.run(prompts.submit_prompt(request, db=db, current_user=CurrentUser("operator", "owner")))
+    db.rollback.assert_awaited_once()
+    assert result["status"] == "accepted" and result["issue"]["id"] == str(issue.id)
+    assert result["plan"] is None and hint in result["plan_error"]
+    assert "private diagnostic" not in repr(result)
 
 
 def test_written_task_reference_does_not_point_to_a_github_issue():
@@ -159,6 +190,17 @@ def test_snapshot_manifest_rejects_drift_and_new_links(monkeypatch, tmp_path):
     with pytest.raises(ValueError, match="link"):
         read_snapshot(index)
     assert "link.py" not in workspace_snapshot(root)
+
+
+def test_binary_files_keep_their_digest_without_becoming_editable_text(tmp_path):
+    data = b"\xff\xfe\xcc"
+    (tmp_path / "binary.py").write_bytes(data)
+    (tmp_path / "nul.py").write_bytes(b"data\x00")
+    (tmp_path / "empty.py").write_bytes(b"")
+    files = workspace_snapshot(tmp_path)
+    assert files["binary.py"]["sha256"] == hashlib.sha256(data).hexdigest()
+    assert "content" not in files["binary.py"] and "content" not in files["nul.py"]
+    assert files["empty.py"]["content"] == ""
 
 
 def test_proposal_preview_matches_later_workspace_capture():

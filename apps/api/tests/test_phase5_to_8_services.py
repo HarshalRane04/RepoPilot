@@ -7,12 +7,15 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+from fastapi.testclient import TestClient
 from repopilot_contracts import CodeContextChunk, CodeContextPack, EmbeddingResponse, ImplementationPlan, LLMCallMode, SandboxCommandRequest, TokenUsage
 from repopilot_policy_engine import PolicyEngine as PackagePolicyEngine
 
-from app.api.routes.plans import PlanDecisionRequest, PlanRevisionRequest, approve_plan, reject_plan, revise_plan
+from app.api.routes.plans import PlanDecisionRequest, PlanRevisionRequest, reject_plan, revise_plan
 from app.db.models import AgentRun, CodeChunk, Installation, Issue, Plan, Repository, RepositoryIndex
-from app.services.auth import CurrentUser
+from app.db.session import get_db
+from app.main import app
+from app.services.auth import CurrentUser, get_current_user
 from app.services.model_gateway import ModelGateway
 from app.services.planning import PlanningPromptBuilder, PlanningService, implementation_plan_from_db
 from app.services.policy import PolicyEngine
@@ -525,7 +528,7 @@ def test_plan_loader_ignores_runtime_metadata() -> None:
     assert loaded.files_to_modify == ["apps/api/app/api/routes/repos.py"]
 
 
-def test_plan_approval_stores_stable_hash() -> None:
+def test_plan_approval_stores_stable_hash(monkeypatch) -> None:
     plan_id = uuid4()
     issue_id = uuid4()
     installation = Installation(id=uuid4(), github_installation_id="1", account_name="octo")
@@ -546,15 +549,12 @@ def test_plan_approval_stores_stable_hash() -> None:
     )
     db = FakeApprovalDb(plan=plan, issue=issue, repository=repository)
 
-    response = asyncio.run(
-        approve_plan(
-            plan_id=plan_id,
-            _rate_limit=None,
-            db=db,
-            current_user=CurrentUser(username="harshal", role="owner"),
-        )
-    )
-
+    owner = CurrentUser(username="approval-owner", role="owner")
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: owner)
+    result = TestClient(app).post(f"/plans/{plan_id}/approve")
+    assert result.status_code == 202
+    response = result.json()
     assert response["status"] == "approved"
     assert response["approved_plan_hash"] == plan.plan_json["approved_plan_hash"]
     assert plan.plan_json["plan_hash"] == plan.plan_json["approved_plan_hash"]

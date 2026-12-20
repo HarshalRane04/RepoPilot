@@ -624,11 +624,12 @@ def send(payload: dict, port: int, web_port: int = 3001, *, against: str | None 
             detail = "Check the repository, base revision and owner permissions." if against else "Check local mode, source limits and your permissions."
             if response.status in {403, 409, 422}:
                 try:
-                    reason = json.loads(response.read(2048)).get("detail")
-                    if isinstance(reason, str) and reason.isprintable():
-                        detail = reason[:320]
-                except (ValueError, AttributeError):
-                    pass
+                    error = json.loads(response.read(2048))
+                except ValueError:
+                    error = None
+                reason = error.get("detail") if isinstance(error, dict) else None
+                if isinstance(reason, str) and reason.isprintable():
+                    detail = reason[:320]
             raise ValueError(f"Import refused (HTTP {response.status}). {detail}")
         result = json.loads(response.read(4096))
     finally:

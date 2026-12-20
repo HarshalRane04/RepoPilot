@@ -12,7 +12,7 @@ from app.services.authorization import require_repository_access
 from app.services.model_gateway import ModelProviderError
 from app.services.planning import PlanningService
 from app.services.report_links import task_reference_url
-from app.services.security_envelope import rate_limit, redact_text
+from app.services.security_envelope import rate_limit
 from app.services.source_identity import current_index, require_indexed_source
 from app.services.tasks import create_task, latest_triage, triage_task
 
@@ -84,5 +84,9 @@ async def submit_prompt(
             response["plan"] = {"plan_id": str(plan.id), "run_id": str(plan_run.id), "plan": plan.plan_json}
         except (ValueError, ModelProviderError) as exc:
             await db.rollback()
-            response["plan_error"] = redact_text(str(exc))[:500]
+            response["plan_error"] = (
+                "Planning failed. Check the model and provider settings, then retry from the task."
+                if isinstance(exc, ModelProviderError)
+                else "Planning failed. Review the task and repository snapshot, then retry."
+            )
     return response

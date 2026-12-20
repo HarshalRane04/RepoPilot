@@ -247,7 +247,11 @@ def local_user(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "slack_bot_token", None)
     monkeypatch.setattr(integrations, "record_audit", AsyncMock())
     rate_limiter.clear()
-    app.dependency_overrides[get_db] = lambda: AsyncMock()
+
+    async def override_db():
+        return AsyncMock()
+
+    app.dependency_overrides[get_db] = override_db
     try:
         yield TestClient(app)
     finally:
@@ -261,23 +265,29 @@ def test_reader_connection_one_off_optional_save_and_disconnect(local_user, monk
     client = local_user
     url = "/integrations/read"
     data = {"provider": "linear", "url": LINEAR, "credential": KEY}
-    assert client.post(url, json=data).status_code == 200
+    response = client.post(url, json=data)
+    assert response.status_code == 200
     assert not client.get("/integrations").json()["linear"]
     data["remember"] = True
-    assert client.post(url, json=data).status_code == 400
+    response = client.post(url, json=data)
+    assert response.status_code == 400
     headers = {"X-RepoPilot-Intent": "save-reader"}
     read.side_effect = ReportError("Wrong key", 403)
-    assert client.post(url, json=data, headers=headers).status_code == 403
+    response = client.post(url, json=data, headers=headers)
+    assert response.status_code == 403
     assert not client.get("/integrations").json()["linear"]
     read.side_effect = None
     saved = client.post(url, json=data, headers=headers)
     assert saved.status_code == 200 and saved.headers["Cache-Control"] == "private, no-store"
     assert KEY not in saved.text and KEY not in (tmp_path / "store.json").read_text()
     assert client.get("/integrations").json()["linear"] is True
-    assert client.post(url, json={"provider": "linear", "url": LINEAR}).status_code == 200
+    response = client.post(url, json={"provider": "linear", "url": LINEAR})
+    assert response.status_code == 200
     read.assert_awaited_with(ReportLink.parse(LINEAR), KEY)
-    assert client.delete("/integrations/linear").status_code == 400
-    assert client.delete("/integrations/linear", headers={"X-RepoPilot-Intent": "remove-reader"}).status_code == 204
+    response = client.delete("/integrations/linear")
+    assert response.status_code == 400
+    response = client.delete("/integrations/linear", headers={"X-RepoPilot-Intent": "remove-reader"})
+    assert response.status_code == 204
     assert not client.get("/integrations").json()["linear"]
 
 
@@ -425,22 +435,29 @@ def test_scope_secret_to_successful_read_and_prefer_anonymous_public_access(loca
     credentials = {"credential": key, "remember": True}
     if provider == "jira":
         credentials["email"] = "dev@example.com"
-    assert local_user.post(endpoint, json={**data, **credentials}, headers={"X-RepoPilot-Intent": "save-reader"}).is_success
+    response = local_user.post(endpoint, json={**data, **credentials}, headers={"X-RepoPilot-Intent": "save-reader"})
+    assert response.is_success
     encrypted = (tmp_path / "store.json").read_text()
     assert key not in encrypted and "dev@example.com" not in encrypted
     assert local_user.get("/integrations").json()[provider]
     saved = {**data, "use_saved": True}
-    assert local_user.post(endpoint, json=saved, headers={"X-RepoPilot-User": "guest"}).status_code == 403
-    assert local_user.post(endpoint, json={**saved, "url": other}).status_code == 422
+    response = local_user.post(endpoint, json=saved, headers={"X-RepoPilot-User": "guest"})
+    assert response.status_code == 403
+    response = local_user.post(endpoint, json={**saved, "url": other})
+    assert response.status_code == 422
     assert read.await_count == 1
     if provider in {"gitlab", "jira"}:
-        assert local_user.post(endpoint, json=data).is_success
+        response = local_user.post(endpoint, json=data)
+        assert response.is_success
         read.assert_awaited_with(ReportLink.parse(link), "")
-    assert local_user.post(endpoint, json=saved).is_success
+    response = local_user.post(endpoint, json=saved)
+    assert response.is_success
     assert read.await_args.args[1] == key
     assert read.await_args.kwargs == ({"email": "dev@example.com"} if provider == "jira" else {})
-    assert local_user.delete("/integrations/" + provider, headers={"X-RepoPilot-Intent": "remove-reader"}).status_code == 204
-    assert local_user.post(endpoint, json=saved).status_code == 422
+    response = local_user.delete("/integrations/" + provider, headers={"X-RepoPilot-Intent": "remove-reader"})
+    assert response.status_code == 204
+    response = local_user.post(endpoint, json=saved)
+    assert response.status_code == 422
 
 
 def test_github_app_issue_requires_a_connected_repo_and_explicit_local_owner(local_user, monkeypatch):
@@ -449,15 +466,19 @@ def test_github_app_issue_requires_a_connected_repo_and_explicit_local_owner(loc
     get_token = AsyncMock(return_value="limited")
     monkeypatch.setattr(integrations.GitHubAppTokenProvider, "create_installation_access_token", get_token)
     monkeypatch.setattr(integrations, "_connected_repo", AsyncMock(return_value=None))
-    assert local_user.post(url, json=data).status_code == 403
+    response = local_user.post(url, json=data)
+    assert response.status_code == 403
     monkeypatch.setattr(integrations, "_connected_repo", AsyncMock(return_value="App"))
-    assert local_user.post(url, json=data, headers={"X-RepoPilot-User": "member"}).status_code == 403
-    assert local_user.post(url, json={**data, "provider": "gitlab", "url": GITLAB}).status_code == 422
+    response = local_user.post(url, json=data, headers={"X-RepoPilot-User": "member"})
+    assert response.status_code == 403
+    response = local_user.post(url, json={**data, "provider": "gitlab", "url": GITLAB})
+    assert response.status_code == 422
     get_token.assert_not_awaited()
     monkeypatch.setattr(integrations, "verified_installation", lambda _: "300")
     read = AsyncMock(return_value={"text": "Report"})
     monkeypatch.setattr(integrations, "read_report", read)
-    assert local_user.post(url, json=data).is_success
+    response = local_user.post(url, json=data)
+    assert response.is_success
     get_token.assert_awaited_once_with("300", issue_repository="App")
     read.assert_awaited_once_with(ReportLink.parse(GITHUB), "", installation_token="limited")
 

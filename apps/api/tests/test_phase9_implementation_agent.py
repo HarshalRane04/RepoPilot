@@ -6,6 +6,7 @@ import shutil
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from repopilot_contracts import AgentRunState, ImplementationPlan, PlanApprovalStatus, ToolCallResult, ToolCallStatus
 
 from app.core.config import settings
@@ -300,14 +301,18 @@ def test_implementation_agent_uses_explicit_issue_body_fallback(monkeypatch, tmp
     assert source.joinpath("smoke_app.py").read_text(encoding="utf-8").count("pending") == 1
 
 
-def test_implementation_agent_builds_scoped_markdown_section_note_fallback() -> None:
+@pytest.mark.parametrize("instruction", [
+    "In the Local Stack section, add a concise note that ",
+    "In\tthe Local   Stack section, \nadd a concise note that ",
+])
+def test_implementation_agent_builds_scoped_markdown_section_note_fallback(instruction) -> None:
     issue = Issue(
         id=uuid4(),
         repository_id=uuid4(),
         number=25,
         title="Document isolated production web build",
         body_text=(
-            "Update Docs/RUNBOOK.md only. In the Local Stack section, add a concise note that "
+            f"Update Docs/RUNBOOK.md only. {instruction}"
             "make web-build builds the production runner image without replacing the live development server's .next volume. "
             "Do not modify any other file."
         ),
@@ -338,7 +343,10 @@ def test_implementation_agent_builds_scoped_markdown_section_note_fallback() -> 
     assert call.tool_name == "workspace.replace_text"
     assert call.arguments["path"] == "Docs/RUNBOOK.md"
     assert call.arguments["old_text"] == "## Local Stack"
-    assert "make web-build builds the production runner image" in call.arguments["new_text"]
+    assert call.arguments["new_text"] == (
+        "## Local Stack\n\nmake web-build builds the production runner image "
+        "without replacing the live development server's .next volume."
+    )
 
 
 def test_implementation_agent_skips_apply_patch_diff_payload() -> None:

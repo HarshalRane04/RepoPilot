@@ -10,6 +10,7 @@ import pytest
 from fastapi import HTTPException
 from repopilot_contracts import SandboxCommandResult, ValidationStatus
 
+from app.api.routes import local
 from app.api.routes.review import ComparisonRequest, compare_check
 from app.core.config import settings
 from app.db.models import (
@@ -293,6 +294,27 @@ def pending(sample, monkeypatch):
 
 def original(sample, confirm=None):
     return asyncio.run(origin.original_check(sample.db, sample.plan, actor="local-owner", confirm=confirm))
+
+
+def test_original_check_explains_known_blockers_and_hides_unexpected_diagnostics(pending, monkeypatch):
+    owner = CurrentUser("local-owner", "owner")
+    monkeypatch.setattr(local, "is_local_owner", lambda _: True)
+    monkeypatch.setattr(local, "_require_local", lambda _: None)
+    monkeypatch.setattr(local, "require_plan_access", AsyncMock(return_value=pending.plan))
+    pending.plan.plan_json["commands_to_run"] = []
+    result = asyncio.run(local.original_status(pending.plan.id, owner, pending.db))
+    assert not result["available"] and "Choose one supported" in result["reason"]
+
+    for name in ("original_check", "recorded_original"):
+        monkeypatch.setattr(local, name, AsyncMock(side_effect=ValueError("private diagnostic")))
+    for recorded in (None, uuid4()):
+        result = asyncio.run(local.original_status(pending.plan.id, owner, pending.db, recorded_run=recorded))
+        assert not result["available"] and "Refresh" in result["reason"]
+        assert "private diagnostic" not in result["reason"]
+    with pytest.raises(HTTPException) as caught:
+        asyncio.run(local.check_original(pending.plan.id, local.SourceApproval(scope_hash="a" * 64), owner, pending.db))
+    assert caught.value.status_code == 409 and caught.value.detail == result["reason"]
+    assert SourceCheck not in pending.rows
 
 
 def test_check_original_only_after_explicit_confirmation_and_never_approve(pending):

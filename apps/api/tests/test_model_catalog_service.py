@@ -141,6 +141,9 @@ def test_model_discovery_is_concurrent_across_providers_and_scoped_to_the_creden
         failed = await lookup(provider_id="openai", api_key="reject")
         assert not failed[0] and "echo" not in failed[2]
         assert "reject" not in repr(model_catalog._dynamic_model_cache)
+        monkeypatch.setattr(model_catalog, "_CACHE_SCOPE_KEY", b"replacement" * 3)
+        fresh = await lookup(provider_id="openai", api_key="one")
+        assert fresh[0] != first[0] and len(requested) == 5
 
     monkeypatch.setattr(model_catalog, "fetch_provider_models", fetch)
     try:

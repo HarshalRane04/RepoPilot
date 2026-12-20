@@ -3,13 +3,21 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from app.services.pull_reader import RemoteFile
+from pydantic import BaseModel, Field
 
 _INDEX = re.compile(r"index ([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})(?: \d{6})?")
 _HUNK = re.compile(r"@@ -\d{1,10}(?:,(\d{1,10}))? \+\d{1,10}(?:,(\d{1,10}))? @@(?: .*)?")
+
+
+class RemoteFile(BaseModel):
+    filename: str = Field(min_length=1, max_length=2048)
+    previous_filename: str | None = Field(default=None, max_length=2048)
+    sha: str | None = None
+    patch: str | None = None
+    status: str
+    additions: int = Field(ge=0)
+    deletions: int = Field(ge=0)
 
 
 def candidate(row: RemoteFile, limit: int) -> bool:
