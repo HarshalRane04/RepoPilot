@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -126,6 +127,37 @@ def test_file_pagination_uses_the_expected_count_and_bounded_resource_limit(monk
         read(info)
 
 
+@pytest.mark.parametrize("count", [336, 500])
+def test_large_review_collects_every_page_and_refreshes_checks_without_fetching_files_twice(count, monkeypatch):
+    info = metadata(changed_files=count, additions=count, deletions=count)
+    files = [file(f"feature/{i}.py") for i in range(count)]
+    pages = [files[start:start + 100] for start in range(0, count, 100)]
+    runs = {"total_count": 1, "check_runs": [{"name": "build", "head_sha": HEAD, "conclusion": "success"}]}
+    snapshot, calls = read(info, *pages, info, runs, no_checks()[1])
+    assert snapshot.summary["file_count"] == count and snapshot.summary["succeeded"] == 1
+    assert [item["path"] for item in snapshot.files] == [row["filename"] for row in files]
+    assert [url.split("page=")[-1] for url in calls if "/files?" in url] == [str(i + 1) for i in range(len(pages))]
+    refreshed, calls = read(info, *no_checks(), previous=snapshot)
+    assert refreshed.files == snapshot.files and len(calls) == 3 and not refreshed.checks
+    # Each individual page is small enough. The combined file download must also fit.
+    sizes = [len(json.dumps(page, separators=(",", ":")).encode()) for page in pages]
+    monkeypatch.setattr(pull_reader, "MAX_FILE_PAGES_BYTES", sum(sizes) - 1)
+    with pytest.raises(PullReadError, match="too much data"):
+        read(info, *pages)
+
+
+def test_masking_must_fit_both_the_per_file_and_combined_inline_byte_limits(monkeypatch):
+    raw = "@@ -1 +1 @@\n-a\n+password=x"
+    source = file(patch=raw)
+    size = len(raw.encode())
+    for key in ("MAX_FILE_DIFF", "MAX_DIFF"):
+        with monkeypatch.context() as patch:
+            patch.setattr(pull_reader, key, size)
+            result, _ = read(metadata(), [source], metadata(), *no_checks())
+            assert result.files[0]["patch"] is None and result.summary["missing_diffs"] == 1
+            assert "inline review limits" in result.files[0]["warning"]
+
+
 def test_head_checks_do_not_turn_partial_or_stale_data_into_success():
     runs = {
         "total_count": 4,
@@ -237,7 +269,7 @@ def test_refresh_only_discards_marks_for_actual_file_changes_and_keeps_earlier_n
     assert list(row.notes) == ["edit"]
 
 
-@pytest.mark.parametrize("movement", ["same", "before", "during", "closed", "merged", "limited", "partial"])
+@pytest.mark.parametrize("movement", ["same", "large", "before", "during", "closed", "merged", "limited", "partial"])
 def test_published_check_snapshot_requires_a_stable_open_head(monkeypatch, movement):
     from contextlib import asynccontextmanager
 
@@ -249,6 +281,8 @@ def test_published_check_snapshot_requires_a_stable_open_head(monkeypatch, movem
             calls.append("pr")
             if movement == "before" or (movement == "during" and len(calls) > 1):
                 data = metadata(head={"sha": BASE, "ref": "newer"})
+            elif movement == "large":
+                data = metadata(changed_files=MAX_FILES + 1)
             elif movement in {"closed", "merged"}:
                 data = metadata(state="closed", merged=movement == "merged")
             else:
@@ -277,7 +311,7 @@ def test_published_check_snapshot_requires_a_stable_open_head(monkeypatch, movem
     monkeypatch.setattr(pull_reader, "_client", fixture)
     evidence = asyncio.run(pull_reader.read_head_checks(REF, token="test-read", expected=HEAD))
     assert evidence["published_head"] == HEAD
-    assert check_conclusion(evidence) == ("success" if movement == "same" else "unknown")
+    assert check_conclusion(evidence) == ("success" if movement in {"same", "large"} else "unknown")
     if movement in {"before", "during"}:
         assert evidence["head"] == BASE and not evidence["checks"] and evidence["warnings"]
     if movement in {"before", "closed", "merged"}:

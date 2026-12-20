@@ -16,9 +16,11 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from app.services.pull_diff import RemoteFile, candidate, matching_patches
 from app.services.security_envelope import clean_remote_text, redact_text, stable_json_hash
 
-MAX_FILES = 300
+MAX_FILES = 500
 MAX_DESCRIPTION = 6000
 MAX_RESPONSE = 5_000_000
+# Up to five pages of 100 files share the original three-page byte budget.
+MAX_FILE_PAGES_BYTES = 15_000_000
 MAX_DIFF = 2_000_000
 MAX_FILE_DIFF = 180_000
 PULL_URL = re.compile(
@@ -133,17 +135,23 @@ def _prepare_files(
             or sum(line.startswith("-") for line in diff.split("\n")) != row.deletions
         ):
             warning = "The supplied hunk counts do not cover the reported changes."
+        patch = None
+        if not warning:
+            masked = "\n".join(redact_text(line) for line in diff.split("\n"))
+            # Replacement markers can be longer than the values they mask.
+            size = max(size, len(masked.encode()))
+            if size > min(remaining, MAX_FILE_DIFF):
+                warning = "This file exceeds the inline review limits."
+            else:
+                patch = masked
+                remaining -= size
+                if patch != diff:
+                    warning = "Potential secrets were masked. Check the original on GitHub."
         fingerprint = stable_json_hash([
             row.filename, row.previous_filename, row.status, row.sha, row.additions, row.deletions, diff,
             # Unavailable or partial text cannot establish that a viewed file is unchanged.
-            pull.revision if warning or not row.sha else None,
+            pull.revision if patch is None or not row.sha else None,
         ])
-        patch = None
-        if not warning:
-            patch = "\n".join(redact_text(line) for line in diff.split("\n"))
-            remaining -= size
-            if patch != diff:
-                warning = "Potential secrets were masked. Check the original on GitHub."
         result.append({
             "path": row.filename, "previous": row.previous_filename, "status": _text(row.status, 32),
             "additions": row.additions, "deletions": row.deletions, "fingerprint": fingerprint,
@@ -154,7 +162,10 @@ def _prepare_files(
     return sorted(result, key=lambda item: order[item["path"]])
 
 
-async def _get(client: httpx.AsyncClient, path: str, *, diff: bool = False) -> Any:
+async def _download(
+    client: httpx.AsyncClient, path: str, *, diff: bool = False, remaining: int | None = None,
+) -> bytes:
+    limit = MAX_RESPONSE if remaining is None else min(remaining, MAX_RESPONSE)
     headers = {"Accept": "application/vnd.github.diff"} if diff else {}
     async with client.stream("GET", path, headers=headers) as response:
         if response.status_code == 429 or (
@@ -175,19 +186,40 @@ async def _get(client: httpx.AsyncClient, path: str, *, diff: bool = False) -> A
             raise PullReadError("GitHub did not provide a unified diff.")
         body = bytearray()
         async for block in response.aiter_bytes(65_536):
-            if len(body) + len(block) > MAX_RESPONSE:
+            if len(body) + len(block) > limit:
                 raise PullReadError("GitHub returned too much data. Open the PR on GitHub.", 413)
             body.extend(block)
-        return bytes(body) if diff else json.loads(body)
+        return bytes(body)
+
+
+async def _get(client: httpx.AsyncClient, path: str) -> Any:
+    return json.loads(await _download(client, path))
 
 
 async def _metadata(client: httpx.AsyncClient, ref: PullRef) -> PullInfo:
     pull = PullInfo.model_validate(await _get(client, f"/repos/{ref.slug}/pulls/{ref.number}"))
     if pull.number != ref.number or pull.html_url.lower() != ref.url:
         raise PullReadError("GitHub returned a different pull request. Verify the URL.", 409)
+    return pull
+
+
+async def _file_rows(client: httpx.AsyncClient, ref: PullRef, pull: PullInfo) -> list[RemoteFile]:
+    # Check-only requests need the revision metadata even when the diff is too large.
     if pull.changed_files > MAX_FILES:
         raise PullReadError(f"More than {MAX_FILES} files changed. Review this PR on GitHub.", 413)
-    return pull
+    rows = []
+    remaining = MAX_FILE_PAGES_BYTES
+    for offset in range(0, pull.changed_files, 100):
+        page = offset // 100 + 1
+        path = f"/repos/{ref.slug}/pulls/{ref.number}/files?per_page=100&page={page}"
+        body = await _download(client, path, remaining=remaining)
+        remaining -= len(body)
+        batch = file_page.validate_json(body)
+        if len(batch) != min(100, pull.changed_files - offset):
+            raise PullReadError("GitHub returned an incomplete or changing file list. Try again.", 409)
+        rows.extend(batch)
+    _validate_rows(rows, pull)
+    return rows
 
 
 def _check_rows(page: dict, head: str, source: str) -> tuple[list[dict], bool]:
@@ -243,19 +275,14 @@ async def _read(client: httpx.AsyncClient, ref: PullRef, previous: PullSnapshot 
     if previous and same_revision and not upgrade and not prior.get("retry_diff"):
         files = previous.files
     else:
-        rows = []
-        for offset in range(0, pull.changed_files, 100):
-            page = offset // 100 + 1
-            path = f"/repos/{ref.slug}/pulls/{ref.number}/files?per_page=100&page={page}"
-            rows.extend(file_page.validate_python(await _get(client, path)))
-        _validate_rows(rows, pull)
+        rows = await _file_rows(client, ref, pull)
         retained = {item["path"]: item for item in previous.files if item.get("patch")} if previous and same_revision else {}
         missing = [row for row in rows if row.filename not in retained and candidate(row, MAX_FILE_DIFF)]
         recovered = {}
         if missing:
             try:
                 async with asyncio.timeout(5):
-                    raw = await _get(client, f"/repos/{ref.slug}/pulls/{ref.number}", diff=True)
+                    raw = await _download(client, f"/repos/{ref.slug}/pulls/{ref.number}", diff=True)
                     recovered = matching_patches(raw, missing, limit=MAX_FILE_DIFF, file_count=len(rows))
             except PullReadError as exc:
                 retry_diff = exc.status == 429 or exc.status >= 500

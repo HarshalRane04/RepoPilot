@@ -50,7 +50,7 @@ export function OpenPR({ close, initial, onOpened }: { close: () => void; initia
       <p>{access === "public" ? "Reads a public PR on GitHub.com." :
         "Uses a read token for this repository from the verified GitHub App."} This installation saves a copy of file changes,
         checks and your personal notes until you remove it. No code runs or comments are posted.</p>
-      <small>Up to 300 files. Large or binary changes may need review on GitHub.</small>
+      <small>Up to 500 files. Review large or binary files on GitHub when the diff is unavailable.</small>
       <ErrorBox error={action.error} />
       <div className="actions end"><Button type="button" disabled={action.pending} onClick={close}>Cancel</Button>
         <Button type="submit" icon={Github} variant="primary" loading={action.pending} disabled={!url.trim()}>

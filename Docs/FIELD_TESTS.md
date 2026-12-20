@@ -67,6 +67,10 @@ A separate four-file dependency update was tested locally against that draft hea
 
 On the [combined revision](https://github.com/HarshalRane04/RepoPilot/commit/8362b3d63f709b197d997db1b49baab2195a3503), [all six CI jobs passed](https://github.com/HarshalRane04/RepoPilot/actions/runs/50685645804), including the dependency audits. Both [CodeQL analysis jobs](https://github.com/HarshalRane04/RepoPilot/actions/runs/50685645600) finished successfully, yet GitHub’s separate code scanning check reported 19 new findings. This is another reason to check the complete set of results for the exact revision. [PR checks](https://github.com/HarshalRane04/RepoPilot/pull/30/checks) show the latest run.
 
+### Reviewing the combined draft
+
+Opening [revision 6d78324](https://github.com/HarshalRane04/RepoPilot/commit/6d783248d245c4434c1d8015997942ce96d56e24) in the public PR reader returned HTTP 413. The 336 changed files exceeded the 300-file limit, which also blocked requests for CI status alone. The updated reader loaded all 336 file entries in four pages. It displayed 1,999,617 bytes of patch text after masking, flagged 41 files without an inline patch and identified 32 masked patches. A file entry alone does not establish complete review. Check-only requests now skip the file download and its limit. The [integration guide](INTEGRATIONS.md) describes the bounds.
+
 ## Connector evidence
 
 | Surface | Exercised | Remaining boundary |
