@@ -30,11 +30,11 @@ from app.services.security_envelope import redact_text
 router = APIRouter()
 View = Literal["all", "attention", "active", "review", "waiting", "done", "blocked"]
 GROUPS = {
-    "attention": ["needs_info", "needs_plan", "needs_edits", "approval", "ready", "blocked"],
+    "attention": ["needs_info", "needs_plan", "needs_edits", "investigating", "approval", "ready", "blocked"],
     "active": ["running", "queued"],
     "review": ["local_review", "ready_for_review", "publish"],
     "waiting": ["ci"],
-    "done": ["reviewed", "cancelled", "closed", "rejected"],
+    "done": ["reviewed", "investigated", "cancelled", "closed", "rejected"],
     "blocked": ["blocked"],
 }
 
@@ -52,8 +52,15 @@ def _inbox(repository_ids: list[UUID] | None, search: str, *, issue_id: UUID | N
         Plan.plan_json["execution_blocker"].as_string().is_not(None),
         Plan.plan_json["policy_decision"]["decision"].as_string().in_(("deny", "escalate")),
     )), else_=False)
+    # Distinguish a linked job investigation from a patch that needs edits.
+    # Inspect these fields only for a pending check task, including older plans.
+    investigating = case((
+        Plan.approval_status.in_(("waiting", "draft")) & Issue.reference_url.like("https://github.com/%/pull/%/checks%"),
+        Plan.plan_json["execution_blocker"].as_string().is_not(None)
+        & Plan.plan_json["proposal"].is_(None) & Plan.plan_json["commands_to_run"][0].as_string().is_(None),
+    ), else_=False)
     plan = select(
-        Plan.id, Plan.approval_status, Plan.version, needs_edits.label("needs_edits"),
+        Plan.id, Plan.approval_status, Plan.version, needs_edits.label("needs_edits"), investigating.label("investigating"),
         func.left(Plan.plan_json["source"]["commit_sha"].as_string(), 64).label("source_ref"),
     ).where(
         Plan.issue_id == Issue.id, Plan.id == attempt.plan_id if attempt else true(),
@@ -78,6 +85,7 @@ def _inbox(repository_ids: list[UUID] | None, search: str, *, issue_id: UUID | N
     status = case(
         (state == "CANCELLED", "cancelled"),
         (state == "LOCAL_REVIEWED", "reviewed"),
+        (state == "INVESTIGATED", "investigated"),
         (state == "MERGED_OR_CLOSED", "closed"),
         (or_(state == "REJECTED", plan.c.approval_status == "rejected"), "rejected"),
         (or_(state == "FAILED", dispatch.c.status.in_(["failed", "blocked"])), "blocked"),
@@ -91,6 +99,7 @@ def _inbox(repository_ids: list[UUID] | None, search: str, *, issue_id: UUID | N
         (dispatch.c.status.in_(["queued", "running"]), dispatch.c.status),
         (state.in_(["NEEDS_INFO", "POLICY_REVIEW_PLAN"]), "needs_info"),
         (or_(state.is_(None), state.in_(["WAIT_FOR_APPROVAL", "TRIAGE_ISSUE"])) & plan.c.id.is_(None), "needs_plan"),
+        ((state == "WAIT_FOR_APPROVAL") & plan.c.investigating, "investigating"),
         (plan.c.approval_status.in_(["waiting", "draft"]) & plan.c.needs_edits, "needs_edits"),
         (plan.c.approval_status.in_(["waiting", "draft"]), "approval"),
         (state == "WAIT_FOR_APPROVAL", "ready"),
@@ -308,9 +317,18 @@ async def task_detail(
             "repository": issue.get("repository"), "triage": issue.get("triage"),
         }
     task = (await db.execute(select(task_row(issue_id, attempt)))).mappings().one()
+    # An ID is only a candidate for comparison. Patch verification and source
+    # reconstruction run on demand, never in the polling or history query.
+    digest = AgentStep.output_json["patch_hash"].as_string()
+    captured = select(digest).where(
+        AgentStep.run_id == AgentRun.id, AgentStep.step_name == "IMPLEMENT_PATCH", digest.is_not(None),
+    ).order_by(AgentStep.created_at.desc(), AgentStep.id.desc()).limit(1).correlate(AgentRun).scalar_subquery()
+    client = Plan.plan_json["coding_client"].as_string()
     history = (await db.execute(
         select(
             AgentRun.id, AgentRun.state, AgentRun.started_at, AgentRun.completed_at, AgentRun.plan_id, Plan.version,
+            captured.label("captured_hash"), (Plan.approval_status == "revised").label("revised"),
+            case((client.in_(("claude", "codex")), client)).label("coding_client"),
         ).outerjoin(Plan, Plan.id == AgentRun.plan_id).where(AgentRun.issue_id == issue_id)
         .order_by(AgentRun.started_at.desc(), AgentRun.id.desc()).limit(100)
     )).mappings().all()
@@ -340,6 +358,9 @@ async def run_activity(
         select(
             LLMTrace.id, LLMTrace.agent_name, LLMTrace.mode, LLMTrace.provider, LLMTrace.model,
             LLMTrace.created_at, LLMTrace.cost, LLMTrace.tokens, LLMTrace.latency_ms,
+            LLMTrace.metadata_json["cost_reported"].as_boolean().label("cost_reported"),
+            LLMTrace.metadata_json["usage_in"].as_integer().label("input_tokens"),
+            LLMTrace.metadata_json["usage_out"].as_integer().label("output_tokens"),
         ).where(LLMTrace.agent_run_id == run.id).order_by(LLMTrace.created_at.desc()).limit(100)
     )).mappings().all()
     return {

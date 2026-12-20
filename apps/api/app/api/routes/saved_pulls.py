@@ -1,4 +1,4 @@
-"""Personal reading list. Only an explicit open or refresh contacts GitHub."""
+"""Personal reading list. Explicit open, refresh and comparison actions can contact GitHub."""
 
 from typing import Literal
 from uuid import UUID
@@ -19,6 +19,7 @@ from app.services.audit import record_audit
 from app.services.auth import CurrentUser, get_current_user
 from app.services.authorization import ROLE_LEVELS, require_role
 from app.services.github_app import GitHubAppTokenProvider, GitHubIntegrationError
+from app.services.pull_check_comparison import compare_pull_checks
 from app.services.pull_reader import PullReadError, PullRef, PullSnapshot, read_pull
 from app.services.runtime_secrets import effective_settings
 from app.services.security_envelope import rate_limit, redact_text
@@ -118,11 +119,10 @@ async def _load(
     return row
 
 
-async def _fetch(ref: PullRef, installation: str | None, previous: PullSnapshot | None = None) -> PullSnapshot:
-    token = None
+async def _review_token(ref: PullRef, installation: str | None) -> str | None:
     if installation:
         try:
-            token = await GitHubAppTokenProvider().create_installation_access_token(
+            return await GitHubAppTokenProvider().create_installation_access_token(
                 installation, review_repository=ref.name,
             )
         except (GitHubIntegrationError, httpx.HTTPError, ValueError, OSError) as exc:
@@ -130,6 +130,11 @@ async def _fetch(ref: PullRef, installation: str | None, previous: PullSnapshot 
                 status_code=502,
                 detail="Check the GitHub App's read permissions for pull requests, checks and commit statuses.",
             ) from exc
+    return None
+
+
+async def _fetch(ref: PullRef, installation: str | None, previous: PullSnapshot | None = None) -> PullSnapshot:
+    token = await _review_token(ref, installation)
     try:
         return await read_pull(ref, token=token, previous=previous)
     except PullReadError as exc:
@@ -206,6 +211,31 @@ async def get_saved(
     pull_id: UUID, current_user: CurrentUser = Depends(get_current_user), db: AsyncSession = Depends(get_db),
 ) -> dict:
     return _detail(await _load(db, current_user, pull_id))
+
+
+@router.post("/{pull_id}/compare-checks", dependencies=[fetch_limit])
+async def compare_saved_checks(
+    pull_id: UUID, request: SavedVersion,
+    current_user: CurrentUser = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> dict:
+    row = await _load(db, current_user, pull_id)
+    _require_version(row, request.version)
+    ref, head, base = _parse(row.url), row.summary["head"], row.summary["base"]
+    checks = list(row.checks)
+    installation = effective_settings(settings).github_installation_id if row.access == "installation" else None
+    private = row.access == "installation"
+    await db.commit()
+    token = await _review_token(ref, installation)
+    if private and not token:
+        raise HTTPException(403, detail="Reconnect the GitHub App before comparing this PR.")
+    try:
+        results = await compare_pull_checks(ref, checks=checks, head=head, base=base, token=token)
+    except PullReadError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    # Recheck the reviewer, current installation access and version after I/O.
+    row = await _load(db, current_user, pull_id, lock=True)
+    _require_version(row, request.version)
+    return {"id": str(pull_id), "version": row.version, "head": head, "base": base, "checks": results}
 
 
 @router.post("/{pull_id}/refresh", dependencies=[fetch_limit])

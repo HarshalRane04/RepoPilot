@@ -21,6 +21,37 @@ def checkout(root: Path):
     run_git(root, "commit", "-m", "base")
 
 
+def test_commit_snapshot_reads_pr_tip_without_touching_another_branch_or_worktree(tmp_path, capsys):
+    checkout(tmp_path)
+    run_git(tmp_path, "switch", "-c", "topic")
+    (tmp_path / "copy.py").write_text("print('committed')\n")
+    run_git(tmp_path, "commit", "-am", "PR")
+    tip = run_git(tmp_path, "rev-parse", "HEAD")
+    run_git(tmp_path, "switch", "main")
+    (tmp_path / "copy.py").write_text("print('working')\n")
+    before = run_git(tmp_path, "status", "--porcelain")
+    repopilot.list_projects(tmp_path, commit=tip)
+    assert f"Commit {tip[:10]}" in capsys.readouterr().out
+    payload = repopilot.prepare(tmp_path, review=False, include=["copy.py"], commit=tip)
+    assert payload["base_sha"] == tip
+    assert payload["files"] == [{"path": "copy.py", "content": "print('committed')\n"}]
+    assert "proposal" not in payload
+    assert run_git(tmp_path, "branch", "--show-current") == "main"
+    assert run_git(tmp_path, "status", "--porcelain") == before
+    assert "working" in (tmp_path / "copy.py").read_text()
+
+
+def test_commit_snapshot_rejects_unpinned_refs_and_mixed_checkout_modes(tmp_path):
+    checkout(tmp_path)
+    tip = run_git(tmp_path, "rev-parse", "HEAD")
+    for invalid in ("main", "HEAD", tip[:8], "--help", "", "a" * 40):
+        with pytest.raises(ValueError):
+            repopilot.prepare(tmp_path, review=False, include=[], commit=invalid)
+    for key in ("worktree", "review", "staged", "base", "head", "against"):
+        with pytest.raises(ValueError, match="--commit"):
+            repopilot.prepare(tmp_path, include=[], commit=tip, **{"review": False, key: True})
+
+
 def test_checkout_reads_only_selected_blobs_in_one_batch(tmp_path, monkeypatch):
     checkout(tmp_path)
     (tmp_path / "new.py").write_bytes(b"untracked")
@@ -399,3 +430,154 @@ def test_mixed_project_chooses_suites_by_changes_and_preserves_explicit_checks()
         with pytest.raises(ValueError):
             ProposedChange(title="Check quote", command=invalid[0], additional_commands=invalid[1:],
                            files=[{"path": "quote.py", "content": "pass"}])
+
+
+def test_worktree_snapshot_pins_current_bytes_and_preserves_the_git_index(tmp_path):
+    checkout(tmp_path)
+    edit = tmp_path / "edit me.py"
+    edit.write_text("print(2)\n")
+    run_git(tmp_path, "add", edit.name)
+    edit.write_text("print(3)\n")
+    (tmp_path / "test_example.py").write_text("assert True\n")
+    (tmp_path / "other.py").write_text("not selected\n")
+    warnings = []
+    original = repopilot.prepare(tmp_path, review=False, include=[], warnings=warnings)
+    assert "--worktree" in str(warnings)
+    assert "worktree_paths" not in original and "proposal" not in original
+    assert {f["path"]: f["content"] for f in original["files"]}[edit.name] == "print(1)\r\n"
+    warnings.clear()
+    selected = repopilot.prepare(
+        tmp_path, review=False, worktree=True, include=[], warnings=warnings, with_untracked=["test_example.py"],
+    )
+    assert selected["base_sha"] == original["base_sha"]
+    assert selected["worktree_paths"] == [edit.name, "test_example.py"]
+    assert "1 untracked" in str(warnings) and "proposal" not in selected
+    assert {f["path"]: f["content"] for f in selected["files"]} == {
+        edit.name: "print(3)\n", "copy.py": "print(1)\r\n", "test_example.py": "assert True\n",
+    }
+    assert run_git(tmp_path, "show", ":edit me.py") == "print(2)"
+
+
+@pytest.mark.parametrize("option", [
+    {"review": True}, {"staged": True}, {"base": "main"}, {"head": "main"}, {"check": "pytest"}, {"title": "Work"},
+])
+def test_worktree_is_a_baseline_not_a_proposal(tmp_path, option):
+    with pytest.raises(ValueError, match="--worktree by itself"):
+        repopilot.prepare(tmp_path, include=[], worktree=True, **{"review": False, **option})
+
+
+def test_python_version_parameters_do_not_hide_other_credentials_in_cli_or_api():
+    from app.services.local_projects import validate_files
+    from app.services.plan_contract import SourceFile
+
+    source = 'def bump_build(version, token="build"):\n    if token == "":\n        token = str(token)\n    prerelease_token = str(prerelease_token)\n'
+    assert repopilot.text(source.encode(), "build.py") == source
+    assert validate_files([SourceFile(path="build.py", content=source)]) == {"build.py": source}
+    for problem in [
+        'token = "build"', 'token = "value"', 'def run(token="my-key"):', 'def run(api_key="private", token="rc"):',
+        'if token == "my-value":', 'token = str(other_token)', 'token = str(token) + "extra"',
+        "auth = " + "glpat-" + "demo" * 7, "access = " + "sntryu_" + "demo" * 9,
+        "value = " + "ATATT" + "demo" * 10, "key = " + "lin_api_" + "demo" * 10,
+    ]:
+        payload = source + problem + "\n"
+        with pytest.raises(ValueError, match="build.py at line 5") as error:
+            repopilot.text(payload.encode(), "build.py")
+        assert problem not in str(error.value)
+        with pytest.raises(ValueError, match="credentials"):
+            validate_files([SourceFile(path="build.py", content=payload)])
+
+
+def test_pytest_selection_warns_about_omitted_ancestor_without_reading_it(tmp_path):
+    checkout(tmp_path)
+    (tmp_path / "tests").mkdir()
+    for p in ("conftest.py", "tests/conftest.py", "tests/test_case.py"):
+        (tmp_path / p).write_text("assert True\n" if "test_case" in p else "secret = 'never share this'\n")
+    run_git(tmp_path, "add", ".")
+    run_git(tmp_path, "commit", "-m", "fixtures")
+    warnings = []
+    payload = repopilot.prepare(tmp_path, include=["tests/test_case.py"], review=False, worktree=True, warnings=warnings)
+    assert payload["omitted_config_count"] == 2
+    assert "conftest.py" not in str(payload) and "never share" not in str(payload)
+    assert any("--include conftest.py --include tests/conftest.py" in message for message in warnings)
+    (tmp_path / "test_extra.py").write_text("assert True\n")
+    with pytest.raises(ValueError, match="--include"):
+        repopilot.prepare(tmp_path, include=["tests/test_case.py"], review=False, worktree=True, with_untracked=["test_extra.py"])
+
+
+def helper_checkout(root, target):
+    checkout(root)
+    (root / "tests").mkdir()
+    alias = root / "tests" / "helper.py"
+    alias.symlink_to(target)
+    run_git(root, "add", "tests")
+    run_git(root, "commit", "-m", "linked fixture")
+    return alias
+
+
+def test_git_file_copy_is_explicit_bounded_committed_and_requires_target_selection(tmp_path):
+    alias = helper_checkout(tmp_path, "../copy.py")
+    warnings = []
+    before = repopilot.prepare(tmp_path, include=[], review=False, warnings=warnings)
+    assert all(f["path"] != "tests/helper.py" for f in before["files"])
+    assert any("tests/helper.py" in warning and "--git-link" in warning for warning in warnings)
+    options = {"git_links": ["tests/helper.py"], "review": False}
+    with pytest.raises(ValueError, match="target"):
+        repopilot.prepare(tmp_path, include=[], exclude=["copy.py"], **options)
+    with pytest.raises(ValueError, match="target"):
+        repopilot.prepare(tmp_path, include=["edit me.py", "tests/*"], **options)
+    payload = repopilot.prepare(tmp_path, include=[], worktree=True, **options)
+    files = {file["path"]: file["content"] for file in payload["files"]}
+    assert files["tests/helper.py"] == files["copy.py"] == "print(1)\r\n"
+    assert payload["git_links"] == {"tests/helper.py": "copy.py"}
+    (tmp_path / "copy.py").write_text("other\n")
+    with pytest.raises(ValueError, match="unchanged Git"):
+        repopilot.prepare(tmp_path, include=[], worktree=True, **options)
+    alias.unlink()
+    alias.symlink_to("../../outside.py")
+    with pytest.raises(ValueError, match="committed target"):
+        repopilot.prepare(tmp_path, include=[], worktree=True, **options)
+    clean = repopilot.prepare(tmp_path, include=[], **options)
+    assert clean["files"] == payload["files"]
+
+
+@pytest.mark.parametrize("target", ["../../outside.py", "/tmp/demo.py", "../.private.py", "../skip.env", "./helper.py", "../tests/helper.py"])
+def test_git_link_must_name_a_regular_in_scope_source(tmp_path, target):
+    helper_checkout(tmp_path, target)
+    with pytest.raises(ValueError, match="Git link|supported file|target"):
+        repopilot.prepare(tmp_path, include=[], review=False, git_links=["tests/helper.py"])
+
+
+def test_imported_links_cannot_authorize_edits_or_invent_bytes():
+    from types import SimpleNamespace
+
+    from app.services.local_projects import ImportProject, validate_git_copies
+    from app.services.source_identity import require_editable_paths
+
+    files = {"alias.py": "a", "target.py": "a", "code.py": "code"}
+    links = {"alias.py": "target.py"}
+    project = ImportProject(name="helper", files=[{"path": p, "content": c} for p, c in files.items()],
+                            git_links=links, base_sha="1" * 40, omitted_config_count=2)
+    validate_git_copies(files, project.git_links, {"code.py"}, project.base_sha)
+    index = SimpleNamespace(metadata_json={"git_links": links})
+    require_editable_paths(index, ["code.py"])
+    for name in ("alias.py", "target.py"):
+        with pytest.raises(ValueError, match="read-only"):
+            require_editable_paths(index, [name])
+        with pytest.raises(ValueError, match="unchanged"):
+            validate_git_copies(files, links, {name}, project.base_sha)
+    for bad in ({"alias.py": "code.py"}, {"alias.py": "missing.py"}, {"alias.py": "alias.py"},
+                {"alias.py": "target.py", "target.py": "alias.py"}):
+        with pytest.raises(ValueError, match="matching"):
+            validate_git_copies(files, bad, set(), project.base_sha)
+
+
+def test_hidden_pytest_options_are_counted_but_never_read_or_copied(tmp_path):
+    checkout(tmp_path)
+    (tmp_path / ".pytest.ini").write_text("secret = 'do not read'\n")
+    run_git(tmp_path, "add", ".pytest.ini")
+    run_git(tmp_path, "commit", "-m", "project test configuration")
+    warnings = []
+    plan = repopilot.prepare(tmp_path, review=False, include=["copy.py"], warnings=warnings)
+    assert plan["omitted_config_count"] == 1
+    assert ".pytest.ini" in warnings[0] and "Hidden pytest" in warnings[0]
+    assert "do not read" not in str(plan) and ".pytest.ini" not in str(plan)

@@ -51,7 +51,7 @@ type RequestOptions = {
   timeout?: number;
   base?: string;
   session?: string;
-  intent?: "preview-failure" | "save-oauth-secrets" | "save-github-app-secrets" | "save-model-provider" | "use-local-planner" | "test-model-completion" | "save-reader" | "remove-reader";
+  intent?: "preview-failure" | "preview-repair" | "save-oauth-secrets" | "save-github-app-secrets" | "save-model-provider" | "use-local-planner" | "forget-model-key" | "test-model-completion" | "save-reader" | "remove-reader";
 };
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {

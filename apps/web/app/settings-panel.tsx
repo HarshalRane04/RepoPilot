@@ -1,3 +1,4 @@
+import { GitHubPicker } from "./components/github-picker";
 import { useState } from "react";
 import { ArrowUpRight, ChevronRight, Github, KeyRound, Laptop, LockKeyhole, Moon, ShieldCheck, Sun } from "lucide-react";
 import type {
@@ -57,8 +58,9 @@ function GitHub({ admin }: { admin: boolean }) {
       <div className="spread"><h2><Github size={19} />GitHub</h2>
         <Badge tone={data.runtime.github_writes ? "warning" : "muted"}>{data.runtime.github_writes ? "Writes enabled" : "Writes disabled"}</Badge>
       </div>
-      <p>Sign in to discover repositories. A GitHub App installation supplies access to fetch private source and publish drafts.</p>
+      <p>Connect repositories directly from your verified GitHub App. Signing in with OAuth also lists repositories, with read-only discovery.</p>
       <div className="actions">
+        {data.user.role === "owner" && <GitHubPicker label="Choose repositories" />}
         {data.user.mode === "github-oauth" ? <Badge tone="positive">Signed in as {data.user.username}</Badge> : <SignIn />}
         <a href="#repositories" className="text-link">Repositories <ArrowUpRight size={14} /></a>
       </div>
@@ -207,8 +209,15 @@ function Policy({ cost }: { cost: boolean }) {
   const p = policy.data;
   if (policy.error) return <ErrorBox error={policy.error} retry={() => policy.mutate()} />;
   if (!p) return <Loading />;
-  if (cost) return <section><h2>Run cost limit</h2><p>Configured maximum per run · {formatUsd(p.max_cost_per_run)} USD</p>
-    <p>Cost and token records for an individual run are available under Activity.</p></section>;
+  if (cost) return <section><h2>Model usage per run</h2>
+    <dl className="details-list">
+      <div><dt>Model calls</dt><dd>{p.max_llm_calls_per_run.toLocaleString()}</dd></div>
+      <div><dt>Tokens</dt><dd>{p.max_tokens_per_run.toLocaleString()}</dd></div>
+      <div><dt>Reported cost</dt><dd>{formatUsd(p.max_cost_per_run)} USD</dd></div>
+    </dl>
+    <p>RepoPilot checks the recorded usage before a request. A single request can cross a limit. When the provider omits prices,
+      only the call and token counts apply. External tools such as Codex and Claude Code have separate billing.</p>
+    <p>Open Activity on a task to see its usage.</p></section>;
   return <>
     <section><h2>Approval policy</h2><p>The current server policy evaluates file and command limits. An execution plan still needs explicit approval.</p>
       <dl className="details-list">

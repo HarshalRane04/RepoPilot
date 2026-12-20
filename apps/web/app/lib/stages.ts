@@ -9,7 +9,7 @@ export const phases = [
   { label: "Review", tab: "changes", events: ["PUBLISH_REVIEW", "OPEN_DRAFT_PR", "LOCAL_REVIEW", "WAIT_FOR_CI", "READY_FOR_REVIEW", "LOCAL_REVIEWED"] },
 ] satisfies { label: string; tab: TaskTab; events: string[] }[];
 
-export type StageState = "observed" | "active" | "failed" | "waiting" | "stopped" | "complete" | "unknown";
+export type StageState = "observed" | "active" | "failed" | "waiting" | "stopped" | "superseded" | "complete" | "unknown";
 
 export function stageStates(task: Task, approvedAt?: string | null): StageState[] {
   const stages = task.stages ?? [];
@@ -29,7 +29,7 @@ export function stageStates(task: Task, approvedAt?: string | null): StageState[
   if (passed > edits && passed >= 0 && scan > passed && stages.slice(scan + 1).some(e => phases[4].events.includes(e))) {
     result[3] = "complete";
   }
-  if (["needs_info", "needs_plan", "needs_edits"].includes(task.status)) result[0] = "waiting";
+  if (["needs_info", "needs_plan", "needs_edits", "investigating"].includes(task.status)) result[0] = "waiting";
   if (task.status === "approval") result[1] = "waiting";
   if (task.status === "ready") result[2] = "waiting";
   if (task.status === "rejected") result[task.plan_id ? 1 : 0] = "stopped";
@@ -45,7 +45,9 @@ export function stageStates(task: Task, approvedAt?: string | null): StageState[
     if (failure === 3 && edits >= 0 && validation >= 0) result[2] = "complete";
     result[failure] = "failed";
   }
-  if (task.status === "cancelled") result[phase] = "stopped";
+  if (task.status === "cancelled") {
+    result[phase] = task.approval_status === "revised" ? "superseded" : "stopped";
+  }
   if (isActive(task)) result[phase] = "active";
   return result;
 }

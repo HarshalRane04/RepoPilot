@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db.models import AgentRun, Plan
 from app.services.auth import CurrentUser
 from app.services.change_review import load_change
-from app.services.local_projects import SourceFile, read_plan_snapshot, validate_files
+from app.services.local_projects import SourceFile, read_plan_snapshot, validate_files, validate_git_copies
 from app.services.planning import approved_plan_hash_matches
 from app.services.review_evidence import require_complete_review, review_evidence, review_progress
 from app.services.review_patch import patch_for_review
@@ -49,7 +49,10 @@ async def checkout_return(db: AsyncSession, run: AgentRun, user: CurrentUser, pa
     if not source.get("repository_id"):
         raise ValueError("Missing original source.")
     index = await current_index(db, UUID(source["repository_id"]))
-    if not index or not index.metadata_json.get("base_sha") or index.metadata_json["base_sha"] != index.commit_sha:
+    metadata = index.metadata_json if index else {}
+    links = metadata.get("git_links", {})
+    identity = metadata.get("snapshot_sha256") if links or metadata.get("worktree_paths") else metadata.get("base_sha")
+    if not index or not metadata.get("base_sha") or identity != index.commit_sha:
         raise ValueError("This review needs an original Git checkout export.")
     original = await asyncio.to_thread(read_plan_snapshot, index, plan)
     files = await asyncio.to_thread(checkout_files, original, patch)
@@ -73,7 +76,9 @@ async def checkout_return(db: AsyncSession, run: AgentRun, user: CurrentUser, pa
             imported, _ = await load_change(db, initial)
         tip = proposal.get("head_sha")
 
+    validate_git_copies(original, links, files.keys() | imported.keys(), metadata["base_sha"])
     return {
-        "version": 1, "run": str(run.id), "patch": patch_hash, "base": index.commit_sha, "tip": tip,
+        **({"git_links": links} if links else {}),
+        "version": 1, "run": str(run.id), "patch": patch_hash, "base": metadata["base_sha"], "tip": tip,
         "original": content_hashes(original), "imported": content_hashes(imported), "files": files,
     }

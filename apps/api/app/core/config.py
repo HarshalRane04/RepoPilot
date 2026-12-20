@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     celery_broker_url: str = Field(default="redis://localhost:6379/1", alias="CELERY_BROKER_URL")
     celery_result_backend: str = Field(default="redis://localhost:6379/2", alias="CELERY_RESULT_BACKEND")
 
+    linear_reader: str | None = Field(default=None, alias="REPOPILOT_LINEAR_READER", repr=False, exclude=True)
+    slack_reader: str | None = Field(default=None, alias="REPOPILOT_SLACK_READER", repr=False, exclude=True)
+    gitlab_reader: str | None = Field(default=None, alias="REPOPILOT_GITLAB_READER", repr=False, exclude=True)
+    jira_reader: str | None = Field(default=None, alias="REPOPILOT_JIRA_READER", repr=False, exclude=True)
+    sentry_reader: str | None = Field(default=None, alias="REPOPILOT_SENTRY_READER", repr=False, exclude=True)
     linear_api_key: str | None = Field(default=None, alias="REPOPILOT_LINEAR_API_KEY", repr=False, exclude=True)
     slack_bot_token: str | None = Field(default=None, alias="REPOPILOT_SLACK_BOT_TOKEN", repr=False, exclude=True)
 

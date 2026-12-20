@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkoutCommand, clients, launch, sessionPrompt, type AgentClient, type AgentScope } from "./handoff.ts";
+import { checkoutCommand, connectedCommand, clients, launch, oneShotCommand, sessionPrompt, type AgentClient, type AgentScope } from "./handoff.ts";
 
 const task = "b0123cde-aaaa-4123-8333-aaaaaaaaaaaa";
 const plan = "c1234def-bbbb-4123-8444-bbbbbbbbbbbb";
@@ -66,4 +66,67 @@ test("failure sharing requires a previewed digest and changes the instructions w
   assert.doesNotMatch(launch("codex", snapshot, read, api, app), /failure/);
   assert.doesNotMatch(sessionPrompt(read), /propose_edits|read_original|read_failure/);
   assert.match(sessionPrompt({ ...write, failure }), /read_failure.*read_original.*propose_edits/);
+});
+
+test("connected checkout instructions are preview-only, pin the repository and reject non-local servers", () => {
+  assert.equal(connectedCommand(task, api, app), "python3 scripts/repopilot.py /path/to/repo --review --against " + task);
+  const focused = connectedCommand(task, "http://localhost:8012", "http://127.0.0.1:3012", true, true);
+  assert.ok(focused.endsWith("--staged --against " + task + " --changed-tests --port 8012 --web-port 3012"));
+  assert.doesNotMatch(focused, /--send|--apply/);
+  assert.equal(connectedCommand(task + " --send", api, app), "");
+  assert.equal(connectedCommand(task, api, "https://example.com"), "");
+  assert.match(sessionPrompt(write), /read_lines.*propose_lines/);
+});
+
+
+test("one-time model commands require a safe explicit ID and a usable scope", () => {
+  const command = launch("codex", scope, write, api, app);
+  assert.equal(oneShotCommand(command, "codex", write, "mini-1.1"), command + " --once mini-1.1");
+  assert.equal(oneShotCommand("", "claude", write, "haiku"), "");
+  assert.equal(oneShotCommand(command, "cursor", write, "small"), "");
+  assert.equal(oneShotCommand(command, "codex", { ...write, brief: false }, "mini"), "");
+  assert.equal(oneShotCommand(command, "codex", { ...write, files: false }, "mini"), "");
+  for (const unsafe of ["", "--model", "a --config", "a; echo x", "x$(run)", "file/path", "x".repeat(81)]) {
+    assert.equal(oneShotCommand(command, "codex", write, unsafe), "");
+  }
+});
+
+
+test("CLI progress keeps uncertain exits and accepted proposals distinct", async () => {
+  const { sessionHint, sessionLabel, sessionPoll, sessionTools } = await import("./coding-sessions.ts");
+  const live = { session: task, task, plan, version: 1, client: "codex", proposing: true, status: "running",
+    started_at: "", updated_at: "", proposal: null, proposal_version: null,
+    calls: { task_status: 1, read_lines: 2 }, last_tool: "read_lines" } as const;
+  assert.equal(sessionPoll([live]), 2500);
+  assert.equal(sessionPoll([]), 15000);
+  assert.equal(sessionLabel(live), "Read file lines");
+  assert.deepEqual(sessionTools(live), ["Read task", "Read file lines ×2"]);
+  for (const status of ["quiet", "failed", "incomplete", "no_proposal"] as const) {
+    const ended = { ...live, status };
+    assert.ok(sessionHint(ended));
+    assert.doesNotMatch(sessionLabel(ended), /Submitted/);
+  }
+  const saved = { ...live, proposal: task, proposal_version: 2 };
+  assert.equal(sessionLabel(saved), "Submitted v2");
+  assert.match(sessionHint({ ...saved, status: "failed" }), /was saved/);
+});
+
+
+test("repair commands keep the failed attempt, permitted paths and selected output together", () => {
+  const run = "d2345efa-bbbb-4433-8444-bbbbbbbbbbbb";
+  const failed = { ...scope, run, approval: "approved", can_propose: false, can_repair: true };
+  const repair = { ...write, failure: "a".repeat(64), repair: run };
+  for (const client of ["codex", "claude"] as const) {
+    const command = launch(client, failed, repair, api, app);
+    assert.ok(command.endsWith("--repair-run " + run + " --read-files-for " + plan + " --propose-for " + plan));
+    assert.match(sessionPrompt(repair), /failed copy/);
+    assert.doesNotMatch(sessionPrompt(repair), /read_original|propose_edits/);
+    assert.equal(launch(client, failed, write, api, app), "");
+    assert.equal(launch(client, failed, { ...repair, files: false }, api, app), "");
+    assert.equal(launch(client, failed, { ...repair, failure: undefined }, api, app), "");
+    assert.equal(launch(client, failed, { ...repair, repair: task }, api, app), "");
+    assert.equal(launch(client, { ...failed, can_repair: false }, repair, api, app), "");
+    assert.equal(launch(client, { ...failed, run: "invalid" }, { ...repair, repair: "invalid" }, api, app), "");
+    assert.ok(!launch(client, failed, read, api, app).includes("--repair-run"));
+  }
 });

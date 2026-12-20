@@ -6,7 +6,7 @@
 | Bring a report from Slack or Linear, or a proposal from a coding tool | [Integrations](INTEGRATIONS.md) |
 | Set up an installation and review write permissions | [GitHub App](GITHUB_APP_SETUP.md) and [credential handoff](CREDENTIAL_HANDOFF.md) |
 | Understand the design and its limitations | [Developer research](DEVELOPER_RESEARCH.md) and [Linear analysis](LINEAR_AND_CONNECTORS.md) |
-| Check what was tested locally | [Verification and measurements](VERIFICATION.md) |
+| Check live and local evidence | [Field tests on real projects](FIELD_TESTS.md) and [baseline measurements](VERIFICATION.md) |
 | Follow a task through storage and execution | [Architecture](ARCHITECTURE.md) and [security](SECURITY.md) |
 | Run and recover an instance | [Deployment](DEPLOYMENT_GUIDE.md) and [runbook](RUNBOOK.md) |
 | Contribute or evaluate a model | [Contributing](../CONTRIBUTING.md), [evaluations](EVALS.md) and [model testing](MODEL_TESTING.md) |

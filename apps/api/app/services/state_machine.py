@@ -15,6 +15,7 @@ TERMINAL_STATES = {
     AgentRunState.FAILED.value,
     AgentRunState.MERGED_OR_CLOSED.value,
     AgentRunState.LOCAL_REVIEWED.value,
+    AgentRunState.INVESTIGATED.value,
 }
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
@@ -39,6 +40,7 @@ ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     },
     AgentRunState.WAIT_FOR_APPROVAL.value: {
         AgentRunState.CREATE_BRANCH.value,
+        AgentRunState.INVESTIGATED.value,
         AgentRunState.REJECTED.value,
         AgentRunState.CANCELLED.value,
     },

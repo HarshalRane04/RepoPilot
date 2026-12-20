@@ -14,14 +14,14 @@ from repopilot_contracts import (
     SecurityScanRequest,
     ToolCallRequest,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from app.services.latest import latest_ids
 
 from app.core.config import settings
-from app.db.models import AgentRun, AgentStep, Issue, Plan, RepositoryIndex, ValidationResult as DbValidationResult
+from app.db.models import AgentRun, AgentStep, Issue, LLMTrace, Plan, RepositoryIndex, ValidationResult as DbValidationResult
 from app.db.session import get_db
 from app.services.artifacts import ArtifactStore
 from app.services.audit import record_audit
@@ -77,11 +77,24 @@ async def list_runs(
     db: AsyncSession = Depends(get_db),
 ) -> list[dict[str, object]]:
     require_role(current_user, "viewer")
-    result = await db.execute(select(AgentRun).order_by(AgentRun.started_at.desc()).limit(min(max(limit, 1), 200)))
-    runs = result.scalars().all()
+    # Keep the three-query list operation. No live traces means no reported spend.
+    selected = select(AgentRun.id).order_by(AgentRun.started_at.desc(), AgentRun.id.desc()).limit(min(max(limit, 1), 200)).cte()
+    coverage = (
+        select(
+            LLMTrace.agent_run_id,
+            func.bool_and(func.coalesce(LLMTrace.metadata_json["cost_reported"].as_boolean(), LLMTrace.cost > 0)).label("reported"),
+        )
+        .where(LLMTrace.mode == "live", LLMTrace.agent_run_id.in_(select(selected.c.id)))
+        .group_by(LLMTrace.agent_run_id).subquery()
+    )
+    runs = (await db.execute(
+        select(AgentRun, coverage.c.reported).join(selected, selected.c.id == AgentRun.id)
+        .outerjoin(coverage, coverage.c.agent_run_id == AgentRun.id)
+        .order_by(AgentRun.started_at.desc(), AgentRun.id.desc())
+    )).all()
     if not runs:
         return []
-    run_ids = [run.id for run in runs]
+    run_ids = [run.id for run, _ in runs]
     step_rows = await db.execute(
         select(AgentStep).options(load_only(AgentStep.run_id, AgentStep.step_name, AgentStep.status))
         .where(AgentStep.id.in_(latest_ids(AgentStep, AgentStep.run_id, AgentStep.created_at, AgentStep.run_id.in_(run_ids))))
@@ -97,7 +110,7 @@ async def list_runs(
     for validation in validation_rows.scalars().all():
         validations_by_run.setdefault(validation.run_id, []).append(validation)
     response: list[dict[str, object]] = []
-    for run in runs:
+    for run, reported in runs:
         step = latest_steps.get(run.id)
         validation_list = validations_by_run.get(run.id, [])
         response.append(
@@ -109,6 +122,7 @@ async def list_runs(
                 "model_used": run.model_used,
                 "total_tokens": run.total_tokens,
                 "total_cost": run.total_cost,
+                "cost_reported": reported,
                 "started_at": run.started_at,
                 "completed_at": run.completed_at,
                 "latest_step": step.step_name if step else None,

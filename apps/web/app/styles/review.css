@@ -123,6 +123,44 @@ textarea.code-editor:focus { box-shadow: inset 0 0 0 1px var(--focus); }
 .saved-pr .saving { font-size: 12px; color: var(--quiet); margin-top: 8px; }
 .pull-delta { font-size: 13px; color: var(--secondary); }
 .pull-delta p { margin-block: 8px; }
+.pr-ci { container-type: inline-size; }
+.ci-row { display: grid; align-items: center; grid-template-columns: minmax(120px,1fr) minmax(105px,20%) 242px;
+  border-top: 1px solid var(--line); padding: 12px 2px; gap: 10px 20px; font-size: 13px; }
+.paired .ci-row { grid-template-columns: minmax(132px,1fr) repeat(2,minmax(136px,19%)) 242px; }
+.ci-row > * { min-width: 0; overflow-wrap: anywhere; }
+.ci-row .actions { justify-content: flex-end; gap: 7px; }
+.ci-row .btn { font-size: 12px; padding: 5px 9px; }
+.ci-name, .ci-verdict { display: grid; justify-items: start; gap: 4px; }
+.ci-name strong { font-weight: 510; }
+.ci-legend, .ci-label, .ci-verdict time, .ci-name small { font-size: 12px; color: var(--quiet); }
+.ci-label { display: block; margin-bottom: 6px; }
+.ci-legend { padding-block: 9px; border-top: 0; }
+.ci-steps { grid-column: 1/-1; font-size: 12.5px; }
+.ci-steps p { margin: 0; border-left: 2px solid var(--danger); padding: 3px 10px; }
+.ci-steps span { color: var(--quiet); margin-right: 5px; }
+.check-task pre { font: 12px/1.55 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 30vh;
+  overflow: auto; padding: 10px; border-radius: 6px; border: 1px solid var(--line); }
+.check-task summary { display: flex; align-items: center; gap: 6px; min-height: 32px; cursor: pointer; color: var(--secondary); }
+.check-task summary > svg { flex-shrink: 0; }
+.check-task summary:is(:focus-visible, :hover) { color: var(--ink); }
+.check-task details > * + * { margin-top: 8px; }
+.check-task .spread, .check-task .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.check-related { display: grid; gap: 4px; }
+.check-related a { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; padding: 7px 0; font-size: 13px; }
+.check-related a > span:first-of-type { flex: 1 0 140px; overflow-wrap: anywhere; color: var(--ink); }
+.check-related a:is(:focus-visible, :hover) > span:first-of-type { text-decoration: underline; }
+.check-task select { min-width: 0; max-width: 100%; }
+@container (min-width: 780px) {
+  .ci-label { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+}
+@container (max-width: 779.99px) {
+  .ci-row, .paired .ci-row { grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 11px; }
+  .pr-ci .ci-legend { display: none; }
+  .ci-name { grid-column: 1/-1; }
+  .ci-steps { grid-row: 3; }
+  .paired .actions, .ci-row:has(.btn) .actions { grid-column: 1/-1; justify-content: flex-start; }
+  .ci-row .actions { gap: 12px; }
+}
 .pull-checks > p { color: var(--quiet); font-size: 13px; margin: 8px 0 15px; }
 .pull-check, .pull-notes > article { border-top: 1px solid var(--line); padding: 12px 2px; }
 .pull-checks .text-link, .pull-check > a { font-size: 12px; }
@@ -268,3 +306,26 @@ textarea.code-editor:focus { box-shadow: inset 0 0 0 1px var(--focus); }
 .package-commands dd code { white-space: pre-wrap; }
 .package-commands code { font-size: 12px; overflow-wrap: anywhere; }
 .package-commands > p { margin: 5px 0 0; }
+
+.attempt-diff { border-block: 1px solid var(--line); padding: 11px 0; display: grid; gap: 10px; font-size: 12px; }
+.attempt-select, .attempt-results, .attempt-select label, .attempt-results a {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; min-width: 0; }
+.attempt-select > label { font-weight: 500; max-width: 100%; }
+.attempt-select select { width: auto; max-width: 100%; min-width: 0; padding: 6px 10px; font-size: 12px; }
+.attempt-results { color: var(--quiet); }
+.attempt-results a { padding: 3px 0; border-bottom: 1px solid transparent; }
+.attempt-results a:is(:focus-visible, :hover) { color: var(--ink); border-color: var(--line); }
+.attempt-results strong { color: var(--ink); }
+.attempt-results code { color: var(--secondary); }
+.attempt-diff .btn { padding: 5px 9px; font-size: 12px; }
+@media (max-width: 830px) {
+  .attempt-results { flex-direction: column; align-items: flex-start; gap: 1px; }
+  .attempt-results a { gap: 3px 9px; min-height: 33px; }
+  .attempt-results > svg { display: none; }
+  .attempt-select select, .attempt-diff .btn { min-height: 36px; }
+  .attempt-select > label { flex: 1 0 100%; }
+}
+
+.ci-task-link, .evidence-lookup .text-link { display: inline-flex; align-items: center; gap: 6px; width: fit-content; }
+.evidence-lookup .callout-link > span { overflow-wrap: anywhere; }
+.evidence-lookup .callout-link > svg:last-child { margin-left: auto; }

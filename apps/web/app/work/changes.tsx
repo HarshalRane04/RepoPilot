@@ -1,19 +1,24 @@
 import { useMemo, useState } from "react";
+import dynamic from "next/dynamic";
 import { useSWRConfig } from "swr";
-import { Check, CheckCheck, ChevronRight, FileDiff, GitPullRequest, ShieldCheck, Terminal } from "lucide-react";
+import { Check, CheckCheck, ChevronRight, FileDiff, FilePenLine, GitCompareArrows, GitPullRequest, ShieldCheck, Terminal } from "lucide-react";
 import { FileReview, useReviewNotes, type ReviewChange } from "./file-review";
 import type { Patch, Review } from "../../lib/api";
 import { post, publicApiBaseUrl, request } from "../../lib/http";
 import { useAction, useWorkspace } from "../data";
 import { checkoutCommand } from "../lib/handoff";
-import { eventTone, formatDate, repositoryFor, repositoryName } from "../lib/workspace";
+import { can, eventTone, formatDate, go, repositoryFor, repositoryName } from "../lib/workspace";
 import { checkCount, evidenceFor, filePatches, reviewComplete, reviewDrafts } from "../lib/review";
-import { Badge, Button, CopyButton, Dialog, Empty, ErrorBox, Notice } from "../components/ui";
+import { Badge, Button, CopyButton, Dialog, Empty, ErrorBox, Loading, Notice } from "../components/ui";
 import { DownloadFile } from "../components/download";
 import { useDesk } from "./desk";
+import { comparisonLink, priorCaptures } from "../lib/attempts";
+import { AttemptChanges } from "./attempt-changes";
 import { ShareUpdate } from "./share-update";
 import { PackageScripts } from "../components/review-checks";
 import { ImportRange, PlanActions } from "./plan";
+
+const EditTask = dynamic(() => import("../snapshot-editor").then(module => module.EditTask), { loading: () => <Loading /> });
 
 export function Changes({ review }: { review: Review }) {
   const { link } = useDesk();
@@ -29,9 +34,9 @@ export function Changes({ review }: { review: Review }) {
 }
 
 function PatchReview({ review, patch }: { review: Review; patch: Patch }) {
-  const { data } = useWorkspace();
+  const { data, route } = useWorkspace();
   const { mutate } = useSWRConfig();
-  const { issue, writable, link, task, historical, reload } = useDesk();
+  const { issue, writable, link, task, history, historical, reload } = useDesk();
   const files = patch.changed_files;
   const viewed = review.progress.viewed;
   const repo = repositoryFor(data.repositories, issue.repository_id);
@@ -41,17 +46,25 @@ function PatchReview({ review, patch }: { review: Review; patch: Patch }) {
   const editable = writable && patch.verified && !review.progress.completed_at;
   const captured = patch.origin === "captured";
   const evidence = evidenceFor(review);
+  const [editing, setEditing] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [showApply, setShowApply] = useState(false);
+  const compare = route.params.get("since");
+  const select = (id: string) => go(id ? comparisonLink(review.run_id, id) : link("changes"));
+  const options = patch.verified && repo?.snapshot && data.runtime.environment === "local" && data.user.role === "owner" &&
+    data.user.mode === "local-dev-header-auth" && !data.user.github_user_id && review.source?.commit_sha === repo.last_indexed_sha
+    ? priorCaptures(history, review.run_id) : [];
+  const earlier = options.find(attempt => attempt.id === compare);
   const notes = useReviewNotes(reviewDrafts(data.user.username, review));
   const canFinish = editable && !notes.dirty.length && !action.pending && reviewComplete(review);
   const publish = !historical && data.runtime.github_writes && task.status === "publish";
-  const preview = repo?.snapshot && repo.base_sha && review.source?.commit_sha === repo.base_sha &&
+  const preview = repo?.snapshot && repo.base_sha && review.source?.commit_sha === repo.last_indexed_sha &&
     data.runtime.environment === "local" && data.user.role === "owner" && !data.user.github_user_id &&
     !data.runtime.local_blocker && review.pr?.local && !historical && files.length <= 5 &&
     files.every(file => ["create", "modify"].includes(file.change_type)) ?
     checkoutCommand(review.run_id, patch.patch_hash, publicApiBaseUrl()) : "";
   const returned = preview && !!review.progress.completed_at;
+  const exportedCopy = repo?.snapshot && (!repo.base_sha || !!repo.git_links || !!repo.worktree_count);
   const filename = `repopilot-${patch.patch_hash.slice(0, 10)}.diff`;
 
   function update(path: string, change: ReviewChange & { finish?: boolean }) {
@@ -69,6 +82,18 @@ function PatchReview({ review, patch }: { review: Review; patch: Patch }) {
       }
     });
   }
+  const canEdit = editable && !historical && review.pr?.local && task.status === "local_review" && issue.plan &&
+    task.run_id === review.run_id && review.state === "LOCAL_REVIEW" && can(data.user.role, "admin") &&
+    !data.runtime.local_blocker && captured && repo?.snapshot && repo.index_id && files.length <= 5 &&
+    files.every(file => ["create", "modify"].includes(file.change_type));
+  if (earlier) return <AttemptChanges review={review} patch={patch} earlier={earlier} options={options} select={select} />;
+  if (compare) return <Notice tone="warning" action={<a className="btn" href={link("changes")}>Full patch</a>}>
+    This comparison is unavailable. Choose an earlier recorded patch from the same task and snapshot.
+  </Notice>;
+  if (editing && canEdit && repo) return <div className="repair">
+    <EditTask repo={repo} close={() => setEditing(false)}
+      repair={{ run: review.run_id, hash: patch.patch_hash, references: [] }} />
+  </div>;
   return <div className="changes">
     <div className="review-summary">
       <strong>{files.length} {files.length === 1 ? "file" : "files"}</strong>
@@ -81,6 +106,10 @@ function PatchReview({ review, patch }: { review: Review; patch: Patch }) {
         <ShieldCheck size={14} />Scan · {evidence.scan.label}
       </a>
       <div className="flex-spacer" />
+      {!!options.length && <Button icon={GitCompareArrows} variant="ghost" disabled={action.pending}
+        onClick={() => select(options[0].id)}>Compare attempts</Button>}
+      {canEdit && <Button icon={FilePenLine} disabled={!!notes.dirty.length || action.pending}
+        onClick={() => setEditing(true)}>Edit patch</Button>}
       <ShareUpdate issue={issue} review={review} />
       {captured && patch.verified && patch.artifact_id && <>
         <DownloadFile path={`/runs/${review.run_id}/artifacts/${patch.artifact_id}`} filename={filename} label="Download patch" />
@@ -98,15 +127,19 @@ function PatchReview({ review, patch }: { review: Review; patch: Patch }) {
         </div>
         <p>Run from RepoPilot’s directory. Replace <code>/path/to/repo</code> with the Git root, even for a nested project.</p>
         <pre>{preview}</pre>
+        {!!repo?.worktree_count && <p>Use the checkout with your original local edits, including any untracked files you selected.</p>}
+        {repo?.git_links && <p>Keep the original Git links and targets in place. The preview verifies both without writing to either.</p>}
         <p>The preview compares your files with the base, the first export and this reviewed patch. It skips matches and stops on other edits.</p>
         <p>Add <code>--output correction.diff</code> to save the difference, or <code>--apply</code> to update files without staging them.</p>
       </section> : preview ? <p>Finish the local review to bring back just the remaining changes, including corrections to your original export.</p> : null}
       <details open={!returned}>
-        <summary><ChevronRight size={14} />Apply the full patch to a clean copy</summary>
+        <summary><ChevronRight size={14} />{exportedCopy ? "Apply to a copy of the snapshot" : "Apply the full patch to a clean copy"}</summary>
         {issue.plan?.plan.proposal?.head_sha && <p>The reviewed branch already contains these changes.</p>}
-        <p>Save the patch next to a clean copy at the base below. From the Git root, check that every file is listed. Git can skip paths inside a subdirectory.</p>
+        {exportedCopy ? <p>Download Original source and extract it to a new folder outside the checkout. Save the patch next to that folder.
+          Run these commands in the extracted root. The snapshot digest identifies the imported files. It may include local edits or regular copies of Git links.</p> :
+          <p>Save the patch next to a clean copy at the base below. From the Git root, check that every file is listed. Git can skip paths inside a subdirectory.</p>}
         <pre>git apply --check --verbose ../{filename}{"\n"}git apply --verbose ../{filename}</pre>
-        <div className="actions"><span className="quiet">Base</span><code>{review.source?.commit_sha || "Unknown"}</code>
+        <div className="actions"><span className="quiet">{exportedCopy ? "Snapshot digest" : "Base"}</span><code>{review.source?.commit_sha || "Unknown"}</code>
           {repo?.snapshot && <DownloadFile path={`/local/${repo.id}/source.zip`} filename={repo.name + "-base.zip"} label="Original source" />}</div>
       </details>
     </div>}
@@ -147,18 +180,37 @@ function Publish({ close }: { close: () => void }) {
   const { issue, review, runId, reload } = useDesk();
   const { notify } = useWorkspace();
   const action = useAction();
-  return <Dialog title="Publish a draft pull request?" close={close}>
-    <p>This will write changes to {repositoryName(issue.repository)}, create a GitHub branch and draft PR,
-      and may comment on the linked issue. No merge is requested.</p>
-    <code>Patch {review?.patch?.patch_hash}</code>
+  const [title, setTitle] = useState(issue.title);
+  const [prefix, setPrefix] = useState("repopilot");
+  const [comment, setComment] = useState(false);
+  const [body, setBody] = useState(() => [
+    "## Changes", ...(review?.patch?.changed_files ?? []).map(f => `- ${f.change_type === "create" ? "Add" : "Update"} \`${f.path}\`.`),
+    "", "## Verification", ...(review?.checks ?? []).filter(c => c.current && c.status === "passed").map(c => `- Passed \`${c.command}\`.`),
+  ].join("\n"));
+  const valid = title.trim().length > 0 && body.trim().length > 0 && /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(prefix);
+  return <Dialog title="Publish a draft pull request?" close={() => !action.pending && close()}>
+    <p>This will create a branch and a draft on <strong>{repositoryName(issue.repository)}</strong> targeting <code>{issue.repository?.default_branch}</code>.
+      GitHub may notify watchers and start CI. The branch will stay unmerged.</p>
+    <label className="field">Pull request title
+      <input data-autofocus value={title} disabled={action.pending} maxLength={240} onChange={e => setTitle(e.target.value)} />
+    </label>
+    <label className="field">Description
+      <textarea value={body} rows={7} maxLength={12000} disabled={action.pending} onChange={e => setBody(e.target.value)} />
+    </label>
+    <label className="field">Branch prefix
+      <input value={prefix} disabled={action.pending} maxLength={64} onChange={e => setPrefix(e.target.value)} />
+    </label>
+    {issue.number > 0 && <label className="inline"><input type="checkbox" checked={comment} disabled={action.pending}
+      onChange={e => setComment(e.target.checked)} />Also post a link on issue #{issue.number}</label>}
+    <p className="quiet">Check the text for private details. Publishing patch <code title={review?.patch?.patch_hash}>{review?.patch?.patch_hash.slice(0, 12)}</code>.</p>
     <ErrorBox error={action.error} />
     <div className="actions end">
       <Button disabled={action.pending} onClick={close}>Cancel</Button>
-      <Button variant="primary" loading={action.pending} icon={GitPullRequest} onClick={() => action.run(async () => {
+      <Button variant="primary" disabled={!valid} loading={action.pending} icon={GitPullRequest} onClick={() => action.run(async () => {
         const hash = review?.patch?.patch_hash;
         if (!hash) throw new Error("Refresh the patch before publishing.");
         const result = await post<{ is_local_record: boolean; pr_number: number }>(
-          `/runs/${runId}/open-draft-pr`, { confirmed_patch_hash: hash },
+          `/runs/${runId}/open-draft-pr`, { confirmed_patch_hash: hash, title: title.trim(), body: body.trim(), branch_prefix: prefix, comment_on_issue: comment },
         );
         await reload();
         notify(result.is_local_record ? "Local review only. No GitHub PR was created." : `GitHub draft #${result.pr_number} created.`, result.is_local_record ? "warning" : "positive");

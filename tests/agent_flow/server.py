@@ -84,13 +84,20 @@ class ScriptedHTTP:
                 ]}
             return {"summary": "Checked page boundaries.", "ready_to_write": True}
         if "implementation agent" in system:
-            return {"summary": "Use integer ceiling division.", "tool_calls": [
-                {"tool_name": "workspace.replace_text", "arguments": {
-                    "path": "test_pagination.py" if "outside scope" in raw else "pagination.py",
-                    "old_text": "total // size + 1",
-                    "new_text": "total - size" if "bad change" in raw else "(total + size - 1) // size",
-                }},
-            ]}
+            if "delayed" in raw:
+                await asyncio.sleep(4)
+            assert "workspace.apply_patch" not in raw
+            if body["attempt"] == 1:
+                assert "5|    return total // size + 1" in raw
+            else:
+                assert "bad change" in raw and body["attempt"] == 2
+                assert "5|    return total - size" in raw
+                assert body["previous_validation"]["status"] == "failed"
+            return {"summary": "Use integer ceiling division.", "edits": [{
+                "path": "test_pagination.py" if "outside scope" in raw else "pagination.py",
+                "start_line": 5, "end_line": 5,
+                "replacement": "    return total - size" if "bad change" in raw else "    return (total + size - 1) // size",
+            }]}
         raise AssertionError("Unexpected model request")
 
 

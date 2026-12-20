@@ -17,7 +17,7 @@ Start with a selected disposable repository. Follow [GitHub’s app permissions 
 | Operation | Repository access |
 | --- | --- |
 | Read repository identity, issues and code | Metadata, Issues and Contents read access |
-| Inspect pull requests and CI | Pull requests, Checks and Actions read access for the relevant data |
+| Inspect pull requests and CI | Pull requests, Checks and Commit statuses read access. Add Actions read access for workflow data when needed. |
 | Create a branch, commit and draft PR | Contents and Pull requests write access on the selected target |
 | Post an issue comment | Issue write access on the selected target |
 
@@ -62,6 +62,25 @@ The readiness response now reports `github_mode`:
 - `write_enabled_verified`: write mode is enabled and a write-smoke verification marker exists.
 
 Keep `GITHUB_WRITES_ENABLED=false` until `github_mode=read_only_verified` and you have tested the app on a disposable demo repository. Do not claim production write readiness until the branch/commit/draft-PR smoke test has succeeded.
+
+## Review a checkout on an indexed repository
+
+Use this when the destination is a connected GitHub project and the change already exists in a developer’s checkout. A local snapshot has no GitHub write destination. Select a trusted repository and read the diff before executing any command.
+
+1. In the local owner workspace, configure the App and installation in **Settings → GitHub**. Open **Repositories → Add from GitHub**. Select an available repository and choose **Connect**. Review the selected repository’s visibility and default branch.
+2. Choose **Fetch & index**. Compare the indexed commit with `git rev-parse HEAD` for a working tree or staged review. For a committed range, compare the base revision instead.
+3. Choose **Review checkout**. Use the repository ID and ports shown in the app. The example below assumes the default ports and a new, untracked Python test.
+
+```sh
+python3 scripts/repopilot.py /path/to/checkout --against REPOSITORY_UUID \
+  --review --with-untracked tests/test_regression.py --changed-tests
+```
+
+Inspect the preview before repeating it with `--send`. The helper submits the reviewed file contents, hashes for originals and proposal metadata. The server verifies the installation, source acquisition record, revision and original file hashes against its own checkout. The response opens a waiting plan. Submission does not run a test, create a branch or push code.
+
+Use `--changed-tests` for a Python-only patch when the new or modified tests should run from the repository root. RepoPilot derives literal paths for `python -m pytest` from the selected files. Omit the flag to use a project check. Passing focused tests leaves other coverage unknown. Use `--staged` or `--base REF --head REF` instead of `--review` for staged or committed changes. `--worktree` and `--git-link` belong to local snapshots.
+
+After a separately confirmed publication, open **Checks → Refresh GitHub checks**. The App reads the published head and checks that the PR still points at it. Missing status permissions can leave the check-run list visible with a warning. Inspect partial results on GitHub. A changed head, missing results or an incomplete read cannot establish success. See [the public draft exercise](FIELD_TESTS.md#one-public-draft).
 
 ## Verify each path separately
 

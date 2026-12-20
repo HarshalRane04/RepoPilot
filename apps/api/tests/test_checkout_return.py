@@ -158,3 +158,61 @@ def test_remaining_diff_roundtrip(tmp_path, before, after):
     repopilot.git(tmp_path, "apply", "--check", "-", data=delta)
     repopilot.git(tmp_path, "apply", "-", data=delta)
     assert (tmp_path / name).read_bytes() == after
+
+
+def helper_review(root, monkeypatch):
+    review = build(root, monkeypatch)
+    link = root / "tests/helper.py"
+    link.symlink_to("./old.py")
+    repopilot.git(root, "add", "tests/helper.py")
+    commit(root)
+    review["base"] = repopilot.resolve_commit(root, "HEAD")
+    review["original"]["tests/helper.py"] = review["original"]["tests/old.py"]
+    review["git_links"] = {"tests/helper.py": "tests/old.py"}
+    return review
+
+
+def test_apply_does_not_follow_or_edit_a_reviewed_git_link(tmp_path, monkeypatch):
+    review = helper_review(tmp_path, monkeypatch)
+    link, target = tmp_path / "tests/helper.py", tmp_path / "tests/old.py"
+    before = (os.readlink(link), link.lstat().st_ino, target.stat().st_ino, target.read_bytes())
+    receive(tmp_path, review, apply=True)
+    receive(tmp_path, review, apply=True)
+    assert before == (os.readlink(link), link.lstat().st_ino, target.stat().st_ino, target.read_bytes())
+    assert "min(5" in (tmp_path / "main.py").read_text()
+    assert not repopilot.git(tmp_path, "diff", "--cached")
+
+
+@pytest.mark.parametrize("change", ["link", "index-link", "target", "index-target", "missing", "both", "edited", "chain", "unmapped", "type"])
+def test_git_copy_return_aborts_before_writing_on_any_drift(tmp_path, monkeypatch, change):
+    review = helper_review(tmp_path, monkeypatch)
+    link, target = tmp_path / "tests/helper.py", tmp_path / "tests/old.py"
+    if change in {"link", "index-link"}:
+        link.unlink()
+        link.symlink_to("../main.py")
+        if change == "index-link":
+            repopilot.git(tmp_path, "add", "tests/helper.py")
+            link.unlink()
+            link.symlink_to("./old.py")
+    elif change in {"target", "index-target"}:
+        target.write_text("pass")
+        if change == "index-target":
+            repopilot.git(tmp_path, "add", "tests/old.py")
+            target.write_text("assert True\n")
+    elif change == "missing":
+        repopilot.git(tmp_path, "rm", "--cached", "tests/helper.py")
+    elif change == "both":
+        target.write_text("pass")
+        review["original"]["tests/helper.py"] = review["original"]["tests/old.py"] = repopilot.digest(b"pass")
+    elif change == "edited":
+        review["imported"]["tests/helper.py"] = review["original"]["tests/helper.py"]
+    elif change == "chain":
+        review["git_links"]["tests/old.py"] = "tests/helper.py"
+    elif change == "unmapped":
+        del review["git_links"]
+    else:
+        review["git_links"] = {"tests/helper.py": []}
+    with pytest.raises(ValueError):
+        receive(tmp_path, review, apply=True)
+    assert "min(" not in (tmp_path / "main.py").read_text()
+    assert not (tmp_path / "tests/new cap.py").exists()

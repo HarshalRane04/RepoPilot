@@ -54,6 +54,22 @@ Validate with pytest.
 
 **Review edits** creates another plan version. Approve the replacement separately. When the task, source identity, snapshot, command and working directory match, **Checks** reuses the earlier original result for comparison. It never counts as a passing patch check. Look at **Attempts** for earlier work.
 
+### Include a new regression before asking for a fix
+
+From the RepoPilot directory, preview a starting copy. Substitute your checkout and test path.
+
+```sh
+python3 scripts/repopilot.py /path/to/project --worktree \
+  --include 'src/*.py' --include 'tests/*.py' --include pyproject.toml \
+  --with-untracked tests/test_regression.py
+```
+
+The original check now includes the selected working files, including that test. `?` marks a named, untracked addition. To keep the test out of the patch, use this mode. To review the test itself as a change, use `--review`. Add `--send` only after checking the file list. The filters still apply to explicitly named new files.
+
+For a scoped request try `Reject negative fractional version parts. Only modify src/semver/version.py. Validate with python -m pytest.` Inspect the file list and test directory. Revise an inferred plan before granting file access. If a fixture or imported module is missing, include its source and local test configuration in a new export. From the old plan, **Try another snapshot** or **Reuse request** copies the title, description and source link. Select the fresh revision by file count and digest. Existing drafts are protected. Results and approvals stay on the old task.
+
+A tracked file link is skipped by default. If a test helper is a Git symlink, inspect it locally. Select both the link and its target and repeat `--git-link tests/helper.py` for each approved helper. A preview row marked `L` identifies the regular copy made from the committed file. Each target must be a selected, unchanged regular source file inside the project. The limit is 12 links. Chains, directory links, hidden paths and links outside the selection are excluded. Both paths stay read-only in the review. The sandbox contains copies, so tests of symlink behavior need a real checkout.
+
 ## Review an existing Git change
 
 Run these commands from the RepoPilot directory. Replace `/path/to/project` with a Git checkout or a nested package. Paths in the patch remain relative to the Git root.
@@ -68,11 +84,12 @@ python3 scripts/repopilot.py /path/to/project --base main --head feature
 | Mode | What will be packaged |
 | --- | --- |
 | No review flag | Selected files at HEAD. |
+| `--worktree` | Current selected files form the starting snapshot. Use `--with-untracked PATH` for each new test you want included. |
 | `--review` | Tracked working tree compared with HEAD. Use `--with-untracked tests/test_boundary.py` for a named, non-ignored addition. Repeat to include another. |
 | `--staged` | Git index compared with HEAD. Later edits on disk stay out. |
 | `--base main` | Committed changes from the unique merge base to HEAD or the specified `--head`. Both refs must exist locally. The helper never fetches them. |
 
-Preview first. No checkout is uploaded by default. Use repeatable `--include` and `--exclude` globs relative to the supplied folder. Quote the globs. Matching is case-sensitive, `*` can span subdirectories and exclusions win. The preview calls out changes outside the selection. Use `--check` to choose the checks and `--title` to name the review. Deletions, mode changes, renames and symlinks cannot be replayed by this importer.
+Preview first. No checkout is uploaded by default. Use repeatable `--include` and `--exclude` globs relative to the supplied folder. Quote the globs. Matching is case-sensitive, `*` can span subdirectories and exclusions win. The preview calls out changes outside the selection. Use `--check` to choose the checks and `--title` to name the review. Deletions, mode changes, renames and changes to symlinks cannot be replayed. For a large installed GitHub project, [compare against the indexed base](GITHUB_APP_SETUP.md#review-a-checkout-on-an-indexed-repository).
 
 ```sh
 python3 scripts/repopilot.py /path/to/project --review --include '*.py' --include 'pyproject.toml' --exclude 'generated/*' --check pytest
@@ -99,9 +116,29 @@ After inspecting the preview, repeat that exact command with **one** of these su
 
 In **Changes**, check the source scope and diff. After approval use **Run on original** in **Checks** to compare failures. For a mixed implementation and recognized test-file change, **Run with changed tests** applies only those tests to the original implementation. A failure on that copy can show the test exercises the intended bug. Check the assertion before drawing that conclusion. For a failed local patch, **Fix this patch** opens the captured edits, with links to relevant lines. A correction requires fresh approval and checks.
 
+### Investigate a GitHub check
+
+Open **Reviews → Open GitHub PR**. Choose **Checks**, then **Compare with base** to read the recorded results and dates. The comparison makes no changes to GitHub. Check whether the same command still fails on both revisions under the same conditions.
+
+Choose **Draft task** beside a failure to see existing tasks for this check. You can copy its evidence or start a draft from a local snapshot of the exact PR head. If you need a copy, use a trusted local clone that already contains that commit. From the RepoPilot root, replace the sample path and SHA below.
+
+```sh
+python3 scripts/repopilot.py /path/to/repo --commit FULL_PR_HEAD_SHA --projects
+python3 scripts/repopilot.py /path/to/repo --commit FULL_PR_HEAD_SHA \
+  --include 'src/*.py' --include 'tests/*.py' --include pyproject.toml
+```
+
+`--commit` reads committed files locally. It neither fetches code nor switches your branch. It accepts full Git commit IDs. Leave out working changes and review flags. Preview the selection and use `--send` only for code you trust. Use the ports from the dialog if your workspace has nondefault ports. Returning a reviewed change later requires a checkout at that exact revision.
+
+Back in the dialog, refresh the list and choose the snapshot by file count and ID. **Investigate first** leaves the local command open. You can select an equivalent check here or through **Revise** in a plan. GitHub results and local validation are tracked separately. **Open new draft** preserves the PR link, check details and dates for your review. Existing drafts are protected.
+
+Use **Record finding** when the investigation is the result. Pick what you reproduced and describe the comparison, including the environment and any work left. **Save and finish** moves this attempt to Done as **Investigated**. The entry is visible in the workspace and final for that attempt. It leaves both the GitHub verdict and the automated test record alone. You can copy it for a handoff. To remove an unsuitable command on a pending check task without a patch, choose **Revise → Investigate without a local check → Start investigation**. The previous version stays in Attempts.
+
 ### Keep track of several attempts
 
 Use **Agents → Focus** to match the repository, short revision and edit origin. Two checkouts can each have their own T-1. The file summary changes from planned to proposed to recorded as evidence arrives. Open **Compare** for stage-by-stage progress. Open the individual run for the exact check, output and files. A completed worker step alone does not prove tests passed. A saved view remembers a filter in the current browser.
+
+Open the attempt picker to revisit an earlier version without leaving the selected tab. **Superseded** means a newer revision replaced that plan or patch. Use **Changes → Compare attempts** to see what changed between a previous recorded patch and this proposal or result. This view is available to the local owner on the same snapshot. Each result opens its own checks. The comparison link keeps both attempts selected across refreshes. Use **Full patch** before marking files viewed, writing notes or approving the new version.
 
 ### Navigate a review
 
@@ -113,7 +150,9 @@ Open **Shortcuts** in the sidebar to disable single-key shortcuts for this brows
 
 Finish the local review first. On a supported Git export open **Bring back to Git**. Copy the preview command and supply the Git root. It contains the run ID and full patch hash. Review the remaining paths before adding `--apply` or `--output correction.diff`. Applying updates files without staging or committing them. Matching files are skipped. If an unexpected edit or base change is detected, compare the files and re-import the current state. Do not force the patch onto other work.
 
-For a clean Git copy at the exact base, save the downloaded patch outside it. From the Git root, run `git apply --check --verbose ../change.diff` with the actual filename. Confirm every expected file is listed. Apply only after inspection. A full patch may already be present in the working tree you exported.
+Use the original checkout for a `--worktree` task. The preview checks the imported local bytes, including untracked tests. It also verifies any approved Git links and targets against the commit, index and working tree. A snapshot digest identifies local content and cannot be used as a Git commit. To replay a change outside Git, download **Original source**, extract it to a new directory and place the patch next to that directory. Use `git apply --check --verbose ../change.diff` from its root.
+
+For a clean Git copy at the exact base commit, save the downloaded patch outside it. From the Git root, run `git apply --check --verbose ../change.diff` with the actual filename. Confirm every expected file is listed. Apply only after inspection. A full patch may already be present in the working tree you exported.
 
 ## Stop, restart or upgrade
 

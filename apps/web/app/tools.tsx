@@ -245,7 +245,7 @@ function Evaluations() {
         <h3>Workspace activity</h3>
         <ErrorBox error={runs.error} retry={() => runs.mutate()} />
         {runs.data && <>
-          <p>Latest {runs.data.length} runs. Averages include completed attempts with valid timestamps, including approval time.</p>
+          <p>Latest {runs.data.length} runs. Averages include completed attempts with valid timestamps, including approval time. Mean cost excludes attempts without complete provider pricing.</p>
           <dl className="details-list">
             <div><dt>Repositories</dt><dd>{live.connectedRepositoryCount}</dd></div>
             <div><dt>Completed</dt><dd>{live.completedCount}</dd></div>

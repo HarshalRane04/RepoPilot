@@ -4,10 +4,22 @@ export type Provider = "linear" | "slack" | "github" | "jira" | "gitlab" | "sent
 export type ReportSource = { url: string; label: string; provider: Provider };
 export type InspectedReport = ReportSource & {
   can_read: boolean;
+  can_use_installation: boolean;
+  saved: boolean;
   related: Array<{ id: string; number: number; title: string; owner: string; name: string; repository_id: string }>;
 };
 export type Report = { url: string; text: string; title: string; state: string; updated: string; truncated: boolean };
-export type Connections = { local_owner: boolean; linear: boolean; slack: boolean };
+export type Reader = Exclude<Provider, "github">;
+export type Connections = { local_owner: boolean } & Record<Reader, boolean>;
+export const publicReader = (id: Provider) => id === "github" || id === "jira" || id === "gitlab";
+export const examples = {
+  linear: "https://linear.app/team/issue/DEV-123",
+  slack: "https://team.slack.com/archives/…",
+  github: "https://github.com/owner/repo/issues/123",
+  jira: "https://team.atlassian.net/browse/DEV-123",
+  gitlab: "https://gitlab.com/team/project/-/issues/123",
+  sentry: "https://team.sentry.io/issues/123/",
+} as const;
 export const names = {
   linear: "Linear", slack: "Slack", github: "GitHub", jira: "Jira Cloud", gitlab: "GitLab", sentry: "Sentry",
 } as const;
@@ -23,6 +35,8 @@ export function reportSource(url?: string | null): ReportSource | null {
   }
   const github = url.match(/^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/issues\/(\d+)$/);
   if (github) return { url, provider: "github", label: `${github[1]}#${github[2]}` };
+  const check = url.match(/^https:\/\/github\.com\/([a-z0-9][a-z0-9-]{0,38}\/(?!\.{1,2}\/)[a-z0-9_.-]{1,100})\/pull\/([1-9]\d{0,9})\/checks(?:\?check_run_id=[1-9]\d{0,18})?$/);
+  if (check) return { url, provider: "github", label: `${check[1]}#${check[2]} · Checks` };
   const jira = url.match(/^https:\/\/[a-z0-9-]+\.atlassian\.net\/browse\/([A-Z0-9_]+-\d+)$/);
   if (jira) return { url, provider: "jira", label: jira[1] };
   const gitlab = url.match(/^https:\/\/gitlab\.com\/([\w.-]+(?:\/[\w.-]+)+)\/-\/issues\/(\d+)$/);
@@ -44,7 +58,7 @@ export function mergeReport(draft: Draft, url: string, excerpt?: Pick<Report, "t
 // autosave except the timestamp used to identify a Slack reply.
 export function reportCandidate(value: string): string {
   const text = value.trim();
-  if (!/^https:\/\/(?:linear\.app\/[^/]+\/issue\/|[\w-]+\.slack\.com\/archives\/|github\.com\/[^/]+\/[^/]+\/issues\/|[\w-]+\.atlassian\.net\/browse\/|gitlab\.com\/\S+\/-\/issues\/|(?:[\w-]+\.)?sentry\.io\/(?:organizations\/[\w-]+\/)?issues\/)\S+$/i.test(text)) return "";
+  if (!/^https:\/\/(?:linear\.app\/[^/]+\/issue\/|[\w-]+\.slack\.com\/archives\/|github\.com\/[^/]+\/[^/]+\/issues\/|[\w-]+\.atlassian\.net\/browse\/|gitlab\.com\/\S+\/-\/(?:issues|work_items)\/|(?:[\w-]+\.)?sentry\.io\/(?:organizations\/[\w-]+\/)?issues\/)\S+$/i.test(text)) return "";
   const path = text.split(/[?#]/)[0];
   if (!path.includes(".slack.com/")) return path;
   const params = new URLSearchParams(text.split("#")[0].split("?")[1] || "");

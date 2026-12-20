@@ -45,6 +45,7 @@ class AgentRunState(StrEnum):
     READY_FOR_REVIEW = "READY_FOR_REVIEW"
     LOCAL_REVIEW = "LOCAL_REVIEW"
     LOCAL_REVIEWED = "LOCAL_REVIEWED"
+    INVESTIGATED = "INVESTIGATED"
     NEEDS_INFO = "NEEDS_INFO"
     REJECTED = "REJECTED"
     FAILED = "FAILED"
@@ -58,6 +59,7 @@ class PlanApprovalStatus(StrEnum):
     APPROVED = "approved"
     REJECTED = "rejected"
     REVISED = "revised"
+    INVESTIGATED = "investigated"
 
 
 class PolicyDecisionType(StrEnum):
@@ -208,10 +210,10 @@ class ImplementationPlan(BaseModel):
     plan_id: str
     issue_id: str
     summary: str | None = None
-    files_to_inspect: list[str] = Field(default_factory=list)
-    files_to_modify: list[str] = Field(default_factory=list)
-    tests_to_add: list[str] = Field(default_factory=list)
-    commands_to_run: list[str] = Field(default_factory=list)
+    files_to_inspect: list[str] = Field(default_factory=list, description="Exact repository-relative paths to read.")
+    files_to_modify: list[str] = Field(default_factory=list, description="Exact file paths to change, including existing tests.")
+    tests_to_add: list[str] = Field(default_factory=list, description="New test file paths only. Put test cases in validation_strategy.")
+    commands_to_run: list[str] = Field(default_factory=list, description="Executable allowlisted checks, one command per entry.")
     intended_changes: list[str] = Field(default_factory=list)
     validation_strategy: list[str] = Field(default_factory=list)
     assumptions: list[str] = Field(default_factory=list)
@@ -319,6 +321,7 @@ class LLMResponse(BaseModel):
     model: str
     tokens: TokenUsage = Field(default_factory=TokenUsage)
     cost: float = Field(default=0.0, ge=0.0)
+    cost_reported: bool | None = None
     latency_ms: int = Field(default=0, ge=0)
     mode: LLMCallMode = LLMCallMode.MOCK
     prompt_hash: str | None = None
@@ -334,6 +337,7 @@ class EmbeddingResponse(BaseModel):
     dimensions: int = Field(ge=1)
     tokens: TokenUsage = Field(default_factory=TokenUsage)
     cost: float = Field(default=0.0, ge=0.0)
+    cost_reported: bool | None = None
     latency_ms: int = Field(default=0, ge=0)
     mode: LLMCallMode = LLMCallMode.MOCK
 
@@ -454,6 +458,7 @@ class DraftPullRequestRequest(BaseModel):
     body: str | None = None
     base_branch: str | None = None
     branch_prefix: str = Field(default="repopilot", min_length=1, max_length=64)
+    comment_on_issue: bool = False
     confirmed_patch_hash: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
@@ -703,6 +708,7 @@ class AgentRunListItem(BaseModel):
     model_used: str | None = None
     total_tokens: int = Field(ge=0)
     total_cost: float = Field(ge=0.0)
+    cost_reported: bool | None = None
     cost_currency: Literal["USD"] = "USD"
     started_at: datetime
     completed_at: datetime | None = None

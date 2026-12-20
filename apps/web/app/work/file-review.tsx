@@ -42,12 +42,17 @@ export function useReviewNotes(notes: ReturnType<typeof noteDrafts>) {
   return { drafts, dirty, edit, saved, initial: notes.saved };
 }
 
-export function FileReview<T extends ReviewFile>({
-  files, viewed, editable, pending, notes, update, filePatch, fallback, fileHint, treeFoot, children, initialPath, sessionId, staleNote,
-}: {
-  files: T[]; viewed: string[]; editable: boolean; pending: boolean; notes: ReturnType<typeof useReviewNotes>;
-  initialPath?: string | null; sessionId?: string; staleNote?: (file: T) => boolean;
+type ReviewActions = {
+  comparison?: false; viewed: string[]; editable: boolean; pending: boolean; notes: ReturnType<typeof useReviewNotes>;
   update: (path: string, change: ReviewChange) => void;
+} | { comparison: true; viewed?: never; editable?: never; pending?: never; notes?: never; update?: never };
+
+export function FileReview<T extends ReviewFile>({
+  files, viewed = [], editable = false, pending = false, notes, update, filePatch, fallback, fileHint,
+  treeFoot, children, initialPath, sessionId, staleNote, comparison,
+}: ReviewActions & {
+  files: T[];
+  initialPath?: string | null; sessionId?: string; staleNote?: (file: T) => boolean;
   filePatch: (file: T, index: number) => string | undefined;
   fallback?: string; fileHint?: (file: T) => ReactNode; treeFoot?: ReactNode; children?: ReactNode;
 }) {
@@ -120,7 +125,7 @@ export function FileReview<T extends ReviewFile>({
       if (!path || !["v", "j", "k"].includes(e.key) || !allowCharacterKey(e)) return;
       if (e.key === "v" && !e.repeat && editable && !pending) {
         e.preventDefault();
-        update(path, { viewed: !viewed.includes(path) });
+        update?.(path, { viewed: !viewed.includes(path) });
       } else if (e.key === "j" || e.key === "k") {
         e.preventDefault();
         choose(e.key === "j" ? next : previous);
@@ -141,10 +146,10 @@ export function FileReview<T extends ReviewFile>({
       </div>}
       {editable && allowLines && <IconButton icon={MessageSquarePlus} label="Add a line note" disabled={!hasLines}
         aria-expanded={linePicker === path} onClick={() => showLinePicker(linePicker === path ? "" : path)} />}
-      <label className="check" title={characterKeys ? "Toggle viewed (V)" : "Toggle viewed"}>
+      {!comparison && <label className="check" title={characterKeys ? "Toggle viewed (V)" : "Toggle viewed"}>
         <input type="checkbox" checked={viewed.includes(path)} disabled={!editable || pending}
-          onChange={e => update(path, { viewed: e.target.checked })} /> Viewed file
-      </label>
+          onChange={e => update?.(path, { viewed: e.target.checked })} /> Viewed file
+      </label>}
     </header>
     {fileHint?.(selected)}
     {!raw && fallback && <Notice tone="warning">Could not separate this file. Showing the complete patch below.</Notice>}
@@ -152,16 +157,16 @@ export function FileReview<T extends ReviewFile>({
 
   return <>
     <FileBreakdown summary={summary} count={files.length} query={query} set={apply}
-      open={open} toggle={() => setOpen(!open)} viewed={viewed.length} />
+      open={open} toggle={() => setOpen(!open)} viewed={comparison ? null : viewed.length} />
     <div className="review-layout" data-tree={files.length < 4 || open ? "visible" : "collapsed"}>
       <aside className="file-tree">
-        <div><strong>Changed files</strong><span>{viewed.length}/{files.length} viewed</span></div>
-        <progress value={viewed.length} max={files.length} aria-label="Review progress" />
+        <div><strong>Changed files</strong><span>{comparison ? files.length : `${viewed.length}/${files.length} viewed`}</span></div>
+        {!comparison && <progress value={viewed.length} max={files.length} aria-label="Review progress" />}
         {(files.length >= 4 || files.some(f => f.change || f.warning)) && <>
           <label className="input-icon"><Search size={14} /><input type="search" placeholder="Filter files" aria-label="Filter files"
             maxLength={240} value={filter} onChange={e => apply({ filter: e.target.value })} /></label>
           <select aria-label="Show files" value={group} onChange={e => apply({ group: e.target.value as FileFilter })}>
-            <option value="all">All files</option><option value="unviewed">Unviewed only</option>
+            <option value="all">All files</option>{!comparison && <option value="unviewed">Unviewed only</option>}
             {!!summary.recovered.length && <option value="recovered">From full GitHub diff</option>}
             {!!summary.gaps.missing.length && <option value="missing">Missing text diff</option>}
             {!!summary.gaps.masked.length && <option value="masked">Masked content</option>}
@@ -175,15 +180,16 @@ export function FileReview<T extends ReviewFile>({
           return <button key={file.path} aria-pressed={path === file.path} onClick={() => choose(file)}
             title={file.path} aria-label={[file.path, "+" + file.additions, "−" + file.deletions,
               seen && "Viewed", issue === "missing" ? "Missing diff" : issue && "Masked content",
-              notes.dirty.includes(file.path) ? "Unsaved note" : notes.initial(file.path) && "Has note"].filter(Boolean).join(" ")}>
+              notes?.dirty.includes(file.path) ? "Unsaved note" : notes?.initial(file.path) && "Has note"].filter(Boolean).join(" ")}>
             {seen ? <CheckCircle2 className="positive ink" size={14} /> : <FileText size={14} />}
             <code><span className="basename">{file.path.slice(split)}</span>
               <small>{split > 0 && <span>{file.path.slice(0, split)}</span>}
                 {file.change && <em>{plain(file.change)}</em>}
                 {file.change_type === "create" && <em className="positive ink">New</em>}
+                {comparison && file.change_type === "delete" && <em className="danger ink">Removed</em>}
                 {issue && <AlertTriangle size={12} className="warning ink" />}
-                {notes.dirty.includes(file.path) ? <MessageSquare size={12} className="warning ink" /> :
-                  notes.initial(file.path) && <MessageSquare size={12} />}
+                {notes?.dirty.includes(file.path) ? <MessageSquare size={12} className="warning ink" /> :
+                  notes?.initial(file.path) && <MessageSquare size={12} />}
                 <span className="file-stat"><b className="positive ink">+{file.additions}</b> <b className="danger ink">−{file.deletions}</b></span>
               </small>
             </code>
@@ -201,10 +207,10 @@ export function FileReview<T extends ReviewFile>({
               <DiffBoundary key={mode + section} raw={patch}>
                 <Suspense fallback={<pre tabIndex={0} aria-label="Plain diff while highlighting">{patch}</pre>}>
                   <Diff patch={patch} mode={mode} wrap={wrap} picker={linePicker === path} closePicker={() => showLinePicker("")}
-                    personal={allowLines ? {
+                    personal={allowLines && notes ? {
                       editable, pending, value: notes.drafts.get(path) ?? notes.initial(path), dirty: notes.dirty.includes(path),
                       edit: next => notes.edit(path, next),
-                      save: () => update(path, { note: notes.drafts.get(path) ?? notes.initial(path) }),
+                      save: () => update?.(path, { note: notes.drafts.get(path) ?? notes.initial(path) }),
                     } : undefined} />
                 </Suspense>
               </DiffBoundary>
@@ -213,8 +219,8 @@ export function FileReview<T extends ReviewFile>({
           <>{toolbar(false)}
             {(raw || fallback) && <div className="diff-view" key={"raw:" + path}><pre tabIndex={0}>{raw || fallback}</pre></div>}
           </>}
-        <ReviewNote key={"note:" + path} initial={notes.initial(path)} editable={editable} pending={pending}
-          value={notes.drafts.get(path)} edit={value => notes.edit(path, value)} save={note => update(path, { note })} />
+        {notes && <ReviewNote key={"note:" + path} initial={notes.initial(path)} editable={editable} pending={pending}
+          value={notes.drafts.get(path)} edit={value => notes.edit(path, value)} save={note => update?.(path, { note })} />}
       </article>}
     </div>
     <footer className="review-footer">
@@ -222,7 +228,7 @@ export function FileReview<T extends ReviewFile>({
       <code>{position < 0 ? "–" : position + 1} / {matches.length}</code>
       <IconButton label="Next file" icon={ChevronRight} onClick={() => choose(next)} disabled={!next} />
       <div className="flex-spacer" />
-      {!!notes.dirty.length && <button className="text-link warning ink" onClick={() => {
+      {notes && !!notes.dirty.length && <button className="text-link warning ink" onClick={() => {
         setQuery({ ...allFiles, order: query.order });
         choose(files.find(file => file.path === notes.dirty[0]));
         requestAnimationFrame(() => panel.current?.querySelector<HTMLButtonElement>(".review-note > button")?.focus());

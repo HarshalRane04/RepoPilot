@@ -15,7 +15,7 @@ from repopilot_contracts import EmbeddingResponse, LLMCallMode, LLMResponse, Tok
 from repopilot_llm_client import (
     build_completion_request,
     extract_completion_content,
-    extract_completion_cost,
+    reported_completion_cost,
     extract_completion_usage,
 )
 from sqlalchemy import select
@@ -119,13 +119,18 @@ class ModelGateway:
                 system_prompt=system_prompt, user_prompt=user_prompt, temperature=temperature,
                 max_tokens=max_tokens, json_mode=json_mode, check_retry=check_retry,
             )
-        except (ModelProviderError, RunStopped, ValueError) as exc:
+        except Exception as exc:
+            # Keep raw adapter errors and response fragments out of task history.
+            expected = isinstance(exc, (ModelProviderError, RunStopped))
+            error = str(exc)[:500] if expected else "The model request failed unexpectedly. Check the provider and retry."
             if progress is not None:
                 progress.status = "cancelled" if isinstance(exc, RunStopped) else "failed"
-                progress.error = str(exc)[:500]
+                progress.error = error
                 progress.latency_ms = _elapsed_ms(started)
                 await db.commit()
-            raise
+            if expected:
+                raise
+            raise ModelProviderError(error) from None
 
         stopped = False
         if progress is not None:
@@ -368,6 +373,7 @@ class ModelGateway:
                 model=response.model,
                 tokens=response.tokens,
                 cost=response.cost,
+                cost_reported=response.cost_reported,
                 latency_ms=response.latency_ms,
                 mode=response.mode,
                 prompt_hash=digest,
@@ -429,13 +435,15 @@ class ModelGateway:
                 mode=LLMCallMode.FALLBACK,
             )
         usage = TokenUsage(**extract_completion_usage(provider_id=provider_id, payload=payload))
+        cost = reported_completion_cost(provider_id=provider_id, payload=payload)
         return EmbeddingResponse(
             embeddings=embeddings,
             provider=provider_id,
             model=model,
             dimensions=dimensions,
             tokens=usage if usage.total else fallback_tokens,
-            cost=extract_completion_cost(provider_id=provider_id, payload=payload),
+            cost=cost or 0.0,
+            cost_reported=cost is not None,
             latency_ms=_elapsed_ms(started),
             mode=LLMCallMode.LIVE,
         )
@@ -522,12 +530,13 @@ class ModelGateway:
 
         usage = extract_completion_usage(provider_id=provider_id, payload=payload)
         tokens = TokenUsage(prompt=usage["prompt"], completion=usage["completion"], total=usage["total"])
-        cost = extract_completion_cost(provider_id=provider_id, payload=payload)
+        cost = reported_completion_cost(provider_id=provider_id, payload=payload)
         return LLMResponse(
             content=content,
             model=model,
             tokens=tokens,
-            cost=cost,
+            cost=cost or 0.0,
+            cost_reported=cost is not None,
             latency_ms=_elapsed_ms(started),
             mode=LLMCallMode.LIVE,
             prompt_hash=prompt_hash,
@@ -588,6 +597,12 @@ class ModelGateway:
     ) -> None:
         if run_id is None:
             return
+        details = redact_data(metadata or {})
+        if response.mode == LLMCallMode.LIVE:
+            details.update({
+                "cost_reported": response.cost_reported if response.cost_reported is not None else response.cost > 0,
+                "usage_in": response.tokens.prompt, "usage_out": response.tokens.completion,
+            })
         db.add(
             LLMTrace(
                 agent_run_id=run_id,
@@ -600,7 +615,7 @@ class ModelGateway:
                 tokens=response.tokens.total,
                 cost=response.cost,
                 latency_ms=response.latency_ms,
-                metadata_json=redact_data(metadata or {}),
+                metadata_json=details,
             )
         )
         run = await db.get(AgentRun, run_id)

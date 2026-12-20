@@ -11,7 +11,7 @@ from app.services.auth import CurrentUser, get_current_user
 from app.services.authorization import require_repository_access
 from app.services.model_gateway import ModelProviderError
 from app.services.planning import PlanningService
-from app.services.report_links import ReportLink
+from app.services.report_links import task_reference_url
 from app.services.security_envelope import rate_limit, redact_text
 from app.services.source_identity import current_index, require_indexed_source
 from app.services.tasks import create_task, latest_triage, triage_task
@@ -31,7 +31,7 @@ class PromptSubmitRequest(BaseModel):
     @field_validator("reference_url")
     @classmethod
     def normalize_reference(cls, value: str | None) -> str | None:
-        return ReportLink.parse(value).url if value is not None else None
+        return task_reference_url(value) if value is not None else None
 
 
 @router.post("", status_code=202)

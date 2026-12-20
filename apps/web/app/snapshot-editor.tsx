@@ -12,12 +12,12 @@ import { PackageScripts, ReviewChecks } from "./components/review-checks";
 import { useDesk } from "./work/desk";
 
 type Revision = {
-  id: string; title: string; commands: string[]; hash?: string; edits: Record<string, string>; reload: () => Promise<void>;
+  id: string; title: string; commands: string[]; hash?: string; reviewRun?: string; edits: Record<string, string>; reload: () => Promise<void>;
 };
 
 export function EditTask({ repo, close, repair, references, context }: {
   repo: RepositoryResponse; close: () => void; context?: ReactNode; references?: SourceRef[];
-  repair?: { run: string; hash: string; command: string; references: SourceRef[] };
+  repair?: { run: string; hash: string; command?: string; references: SourceRef[] };
 }) {
   const { issue, reload } = useDesk();
   const plan = issue.plan!;
@@ -34,15 +34,15 @@ export function EditTask({ repo, close, repair, references, context }: {
   }, [source.isLoading]);
   return <>
     <div className="spread"><h2 ref={start} tabIndex={-1} className="editor-title">{repair ? "Revise patch & checks" : "Edit a copy"}</h2>
-      <Button onClick={close}>{repair ? "Back to checks" : "Back to plan"}</Button></div>
-    {repair && <p>Editing a copy of <code>{repair.hash.slice(0, 12)}</code>. Expand the check for details.</p>}
+      <Button onClick={close}>{repair ? (context ? "Back to checks" : "Back to changes") : "Back to plan"}</Button></div>
+    {repair && <p>Editing a copy of <code>{repair.hash.slice(0, 12)}</code>. {context ? "Expand the check for details." : "Saving creates a new version that needs approval and fresh checks. The earlier review stays in history."}</p>}
     {context}
     <ErrorBox error={source.error} retry={() => source.mutate()} />
     {!source.data && !source.error && <Loading>Opening source…</Loading>}
     {source.data && (repo.index_id === source.data.index_id && (!repair || source.data.patch_hash === repair.hash) ?
       <SnapshotEditor key={plan.id} repo={repo} files={source.data.files} references={repair?.references ?? references} revision={{
-        id: plan.id, title: issue.title, commands: plan.plan.commands_to_run?.length ? plan.plan.commands_to_run : repair ? [repair.command] : [],
-        hash: repair?.hash, edits: source.data.edits, reload,
+        id: plan.id, title: issue.title, commands: plan.plan.commands_to_run?.length ? plan.plan.commands_to_run : repair?.command ? [repair.command] : [],
+        hash: repair?.hash, reviewRun: repair && !context ? repair.run : undefined, edits: source.data.edits, reload,
       }} /> : <Notice tone="warning">The snapshot changed. Refresh the task to see the current source.</Notice>)}
   </>;
 }
@@ -80,6 +80,7 @@ export function SnapshotEditor({ repo, files, revision, references, initialRef }
   const file = paths.find(f => f.path === selection) ?? paths[0];
   if (!file) return <Notice tone="warning">No readable files in this snapshot.</Notice>;
   const { path, content } = file;
+  const linked = !!repo.git_links && (Object.hasOwn(repo.git_links, path) || Object.values(repo.git_links).includes(path));
   const created = added.includes(path);
   const unchanged = !!revision?.hash && sameChecks(revision.commands, selectedChecks) && changes.length === Object.keys(revision.edits).length &&
     changes.every(change => revision.edits[change.path] === change.content);
@@ -126,6 +127,7 @@ export function SnapshotEditor({ repo, files, revision, references, initialRef }
       const endpoint = revision ? `/plans/${revision.id}/edits` : `/local/${repo.id}/propose`;
       const result = await post<{ issue_id: string }>(endpoint, {
         index_id: repo.index_id, request_id: buffer.requestId, proposal,
+        ...(revision?.reviewRun && { review: { run: revision.reviewRun, patch_hash: revision.hash } }),
       });
       storeValue(key, null, true);
       if (revision) await revision.reload();
@@ -172,8 +174,8 @@ export function SnapshotEditor({ repo, files, revision, references, initialRef }
           <CopyButton value={text} label="Copy source" />
         </header>
         <SourceEditor key={path} path={path} text={text} onEdit={edit} jump={jump}
-          readOnly={!editable || locked || action.pending}
-          status={!editable ? "Read only" : locked ? "Five-file limit reached" : !saved ? "Storage unavailable" :
+          readOnly={linked || !editable || locked || action.pending}
+          status={linked ? "Read-only Git helper · export without --git-link to edit its target" : !editable ? "Read only" : locked ? "Five-file limit reached" : !saved ? "Storage unavailable" :
             unchanged ? "Change a file or check to continue" : changes.length ? "Edits saved in this tab" : "Edit a copy to start a review"} />
       </article>
     </div>

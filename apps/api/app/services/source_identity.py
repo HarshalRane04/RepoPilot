@@ -35,6 +35,16 @@ def source_identity(index: RepositoryIndex) -> dict[str, str]:
     }
 
 
+def read_only_paths(index: RepositoryIndex) -> set[str]:
+    links = (getattr(index, "metadata_json", None) or {}).get("git_links", {})
+    return links.keys() | set(links.values())
+
+
+def require_editable_paths(index: RepositoryIndex, paths: list[str]) -> None:
+    if read_only_paths(index).intersection(paths):
+        raise ValueError("Git link copies and their targets are read-only. Choose other files or import without the links.")
+
+
 def require_indexed_source(index: RepositoryIndex | None) -> Path:
     if index is None or not index.chunks_indexed:
         raise ValueError("Index the repository before planning. It has no searchable source files.")
@@ -61,5 +71,7 @@ async def verify_plan_source(db: AsyncSession, plan: Plan, *, path: str | None =
         from app.services.local_projects import read_snapshot
 
         await asyncio.to_thread(read_snapshot, index)
+    if path is not None or getattr(plan, "approval_status", None) == "approved":
+        require_editable_paths(index, plan.plan_json.get("files_to_modify", []) + plan.plan_json.get("tests_to_add", []))
     if path is not None and source != await asyncio.to_thread(Path(path).resolve):
         raise ValueError("The selected workspace does not match the reviewed repository.")

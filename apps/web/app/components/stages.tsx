@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Circle, CircleDot, Minus, X } from "lucide-react";
+import { ArrowRight, Check, Circle, CornerUpRight, CircleDot, Minus, X } from "lucide-react";
 import type { Task } from "../../lib/api";
 import { phases, stageStates } from "../lib/stages";
 import { linkToTask, type TaskTab } from "../lib/workspace";
@@ -13,6 +13,7 @@ export function Stages({ task, compact = false, link, approvedAt }: {
       const state = status[i];
       const title = `${phase.label} · ${state === "unknown" ? "no event recorded" : state === "observed" ? "recorded" : state}`;
       const icon = state === "active" ? <Spinner /> : state === "failed" ? <X /> : state === "stopped" ? <Minus />
+        : state === "superseded" ? <CornerUpRight />
         : state === "waiting" ? <ArrowRight /> : state === "complete" ? <Check /> : state === "observed" ? <CircleDot /> : <Circle />;
       return <li key={phase.label} className={state}>
         <a aria-label={title} href={link ? link(phase.tab) : linkToTask(task, phase.tab)} title={title}>

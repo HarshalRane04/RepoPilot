@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 from repopilot_contracts import PolicyDecisionType, SandboxCommandRequest, SandboxCommandResult, ValidationStatus
 
+from repopilot_policy_engine.command_output import captured_text
 from repopilot_policy_engine.command_workspace import command_workspace
 
 from app.core.config import Settings, settings
@@ -94,7 +95,7 @@ class SandboxRunner:
                     blocked_reason="The local sandbox backend is only allowed when REPOPILOT_ENV=local.",
                 )
             try:
-                with command_workspace(workspace, working_directory) as (cwd, env):
+                with command_workspace(workspace, working_directory, command=request.command) as (cwd, env):
                     return self._execute(
                         command=request.command,
                         args=shlex.split(request.command),
@@ -255,8 +256,8 @@ class SandboxRunner:
                 status=ValidationStatus.FAILED,
                 exit_code=None,
                 duration_ms=int((time.monotonic() - started) * 1000),
-                stdout=redact_text(_decode_output(exc.stdout)),
-                stderr=redact_text(_decode_output(exc.stderr) or "Command timed out."),
+                stdout=captured_text(_decode_output(exc.stdout), redact_text),
+                stderr=captured_text(_decode_output(exc.stderr) or "Command timed out.", redact_text),
             )
 
         return SandboxCommandResult(
@@ -264,8 +265,8 @@ class SandboxRunner:
             status=ValidationStatus.PASSED if completed.returncode == 0 else ValidationStatus.FAILED,
             exit_code=completed.returncode,
             duration_ms=int((time.monotonic() - started) * 1000),
-            stdout=redact_text(completed.stdout)[-8000:],
-            stderr=redact_text(completed.stderr)[-8000:],
+            stdout=captured_text(completed.stdout, redact_text),
+            stderr=captured_text(completed.stderr, redact_text),
         )
 
     def _safe_env(self) -> dict[str, str]:

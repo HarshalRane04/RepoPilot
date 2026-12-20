@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from repopilot_contracts import AgentRunState, ImplementationPlan, PlanApprovalStatus, ToolBlockType, ToolCallRequest
 
@@ -521,7 +522,10 @@ def test_apply_patch_rechecks_actual_diff_paths_and_rolls_back(monkeypatch) -> N
         shutil.rmtree(workspace, ignore_errors=True)
 
 
-def test_executor_allows_workspace_write_under_approved_test_directory() -> None:
+@pytest.mark.parametrize("target, permitted", [
+    ("apps/api/tests/test_approved.py", True), ("apps/api/tests/", False), ("apps/api/tests", False),
+])
+def test_executor_allows_only_the_selected_test_file(target, permitted) -> None:
     plan_id = uuid4()
     issue_id = uuid4()
     run = AgentRun(id=uuid4(), plan_id=plan_id, state=AgentRunState.CREATE_BRANCH.value)
@@ -533,7 +537,7 @@ def test_executor_allows_workspace_write_under_approved_test_directory() -> None
             plan_id=plan_id,
             issue_id=issue_id,
             files_to_modify=["apps/api/app/approved.py"],
-            tests_to_add=["apps/api/tests/"],
+            tests_to_add=[target],
         ),
     )
     workspace = WORKSPACE_ROOT / str(run.id)
@@ -554,12 +558,15 @@ def test_executor_allows_workspace_write_under_approved_test_directory() -> None
                 ),
             )
         )
-        assert (workspace / "apps" / "api" / "tests" / "test_approved.py").is_file()
+        assert (workspace / "apps" / "api" / "tests" / "test_approved.py").is_file() is permitted
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
-    assert result.status == "succeeded"
-    assert result.output["path"] == "apps/api/tests/test_approved.py"
+    if permitted:
+        assert result.status == "succeeded"
+        assert result.output["path"] == "apps/api/tests/test_approved.py"
+    else:
+        assert result.status == "blocked"
 
 
 def test_unsafe_in_process_dependency_audit_adapter_is_not_exposed(monkeypatch) -> None:

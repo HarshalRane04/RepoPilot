@@ -20,7 +20,7 @@ def _excluded(directory: str, names: list[str]) -> set[str]:
 
 
 @contextmanager
-def command_workspace(source: Path, directory: Path) -> Iterator[tuple[Path, dict[str, str]]]:
+def command_workspace(source: Path, directory: Path, *, command: str = "") -> Iterator[tuple[Path, dict[str, str]]]:
     """Never execute a suite in the directory used for review or publication.
 
     This prevents a tool writing cache or generating fixtures from changing
@@ -43,4 +43,14 @@ def command_workspace(source: Path, directory: Path) -> Iterator[tuple[Path, dic
         cwd = checkout / relative
         if not cwd.is_dir() or cwd.resolve() != cwd:
             raise ValueError("Check directory missing from the source copy.")
-        yield cwd, {"HOME": os.fspath(home), "TMPDIR": os.fspath(tmp), "XDG_CACHE_HOME": os.fspath(home / ".cache")}
+        env = {"HOME": os.fspath(home), "TMPDIR": os.fspath(tmp), "XDG_CACHE_HOME": os.fspath(home / ".cache")}
+        # Always test the submitted code. A src-layout package is otherwise
+        # missing or silently shadowed by a copy installed in the runner image.
+        parts = command.split()
+        if parts[:1] == ["pytest"] or parts[:3] in (["python", "-m", "pytest"], ["python3", "-m", "pytest"]):
+            src = cwd / "src"
+            if src.is_dir() and src.resolve() == src:
+                if os.pathsep in os.fspath(src):
+                    raise ValueError("The check directory contains a Python path separator.")
+                env["PYTHONPATH"] = os.fspath(src)
+        yield cwd, env

@@ -70,28 +70,45 @@ class GitHubAppTokenProvider:
         return jwt.encode(payload, self._private_key_material(), algorithm="RS256")
 
     async def create_installation_access_token(
-        self, installation_id: str, *, review_repository: str | None = None,
+        self, installation_id: str, *, review_repository: str | None = None, metadata_only: bool = False,
+        issue_repository: str | None = None,
     ) -> str:
         app_jwt = self.create_app_jwt()
         url = f"{github_api_base_url(self.config.github_api_base_url)}/app/installations/{path_segment(installation_id)}/access_tokens"
-        options = {}
-        if review_repository:
-            options["json"] = {
-                "repositories": [review_repository],
-                "permissions": {"pull_requests": "read", "checks": "read", "statuses": "read"},
-            }
-        async with httpx.AsyncClient(timeout=20) as client:
-            response = await client.post(
-                url,
-                headers={
-                    "Accept": "application/vnd.github+json",
-                    "Authorization": f"Bearer {app_jwt}",
-                    "X-GitHub-Api-Version": "2022-11-28",
-                },
-                **options,
-            )
-        if response.status_code >= 400:
-            raise GitHubIntegrationError(f"GitHub installation token request failed: {response.status_code} {response.text[:240]}")
+        required = {"pull_requests": "read", "checks": "read", "statuses": "read"}
+        if review_repository is not None and not review_repository:
+            raise GitHubIntegrationError("A repository is required for GitHub PR review.")
+        options = {"json": {"repositories": [review_repository], "permissions": required}} if review_repository else {}
+        if issue_repository is not None:
+            if not issue_repository or metadata_only or review_repository is not None:
+                raise GitHubIntegrationError("An issue read needs exactly one repository.")
+            options["json"] = {"repositories": [issue_repository], "permissions": {"issues": "read"}}
+        if metadata_only:
+            if review_repository is not None:
+                raise GitHubIntegrationError("Use a single token scope.")
+            options["json"] = {"permissions": {"metadata": "read"}}
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {app_jwt}",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+            response = await client.post(url, headers=headers, **options)
+            if review_repository and response.status_code == 422:
+                # An installation can grant PRs without granting both CI APIs.
+                # Never fall back to an unrestricted installation token.
+                info = await client.get(url.removesuffix("/access_tokens"), headers=headers)
+                if info.status_code == 200:
+                    data = info.json()
+                    grants = data.get("permissions") if isinstance(data, dict) else None
+                    if isinstance(grants, dict):
+                        subset = {k: v for k, v in required.items() if grants.get(k) in ("read", "write")}
+                        if "pull_requests" in subset and subset != required:
+                            response = await client.post(
+                                url, headers=headers, json={"repositories": [review_repository], "permissions": subset},
+                            )
+        if response.status_code != 201:
+            raise GitHubIntegrationError(f"GitHub installation token request failed ({response.status_code}).")
         token = response.json().get("token")
         if not token:
             raise GitHubIntegrationError("GitHub installation token response did not include a token.")

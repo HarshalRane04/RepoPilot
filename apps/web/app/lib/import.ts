@@ -5,7 +5,7 @@ export const projectFiles = ["package.json", "pyproject.toml", "requirements.txt
 const allowedSources = /\.(go|java|jsx?|json|md|[cm][jt]s|py|rs|toml|tsx?|txt|ya?ml)$/i;
 const excluded = new Set(["__pycache__", "build", "coverage", "dist", "htmlcov", "node_modules", "out", "secrets", "target", "vendor", "venv"]);
 const sensitive = /(^|[._-])(credentials?|private[_-]?key|secrets?|tokens?|service[_-]?account)([._-]|$)/i;
-const suspicious = /ghp_[a-z0-9_]{20,}|github_pat_[a-z0-9_]{20,}|AKIA[a-z0-9]{16}|sk-[a-z0-9_-]{13,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|["']?(?:api[_-]?key|password|secret|token|authorization|private[_-]?key)["']?\s*(?:=|:\s*["'])\s*[^\s,;]+/i;
+const suspicious = /(?:glpat-|sntry[a-z]_|ATAT|lin_api_|xox[baprs]-)[a-z0-9_.=+\/\-]{8,}|ghp_[a-z0-9_]{20,}|github_pat_[a-z0-9_]{20,}|AKIA[a-z0-9]{16}|sk-[a-z0-9_-]{13,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|["']?(?:api[_-]?key|password|secret|token|authorization|private[_-]?key)["']?\s*(?:=|:\s*["'])\s*[^\s,;]+/i;
 export const byteSize = (value: string) => new TextEncoder().encode(value).length;
 
 export function supportedPath(path: string) {
@@ -15,6 +15,12 @@ export function supportedPath(path: string) {
     !parts.some(p => !p || p.startsWith(".") || p.endsWith(".") || p.trim() !== p || excluded.has(p)) &&
     !sensitive.test(name) && !/\.(gen|generated|min|pb)\./.test(name) &&
     (allowedSources.test(name) || projectFiles.includes(path.split("/").at(-1) || ""));
+}
+
+// Mirror the CLI and API exclusions without changing any exported source bytes.
+function scanInput(path: string, content: string) {
+  if (!path.toLowerCase().endsWith(".py")) return content;
+  return content.replace(/^([ \t]*(?:(?:async[ \t]+)?def[ \t]+\w+\([^\n#]*?[(, \t]))token(?=[ \t]*=[ \t]*["'](?:dev|alpha|beta|pre|rc|post|build)["'][ \t]*[,)])|^([ \t]*(?:if|elif|while|assert)[ \t]+)token(?=[ \t]*==[ \t]*(?:""|'')[ \t]*(?:[:#]|$))|^([ \t]*)((?:\w+_)?)token(?=[ \t]*=[ \t]*str\(\4token\)[ \t]*(?:#|$))/gm, "$1$2$3$4label");
 }
 
 function checkedFiles(value: unknown, limit = 200): SourceFile[] {
@@ -35,7 +41,7 @@ function checkedFiles(value: unknown, limit = 200): SourceFile[] {
     const bytes = byteSize(file.content);
     total += bytes;
     if (bytes > 100_000 || total > 650_000) throw new Error("Choose up to 100 KB per file and 650 KB in total.");
-    if (/[\0\u202a-\u202e\u2066-\u2069]/.test(file.content) || suspicious.test(file.content))
+    if (/[\0\u202a-\u202e\u2066-\u2069]/.test(file.content) || suspicious.test(scanInput(file.path, file.content)))
       throw new Error(`Check ${file.path} for credentials, binary data or hidden control characters.`);
     return { path: file.path, content: file.content };
   });
@@ -49,6 +55,15 @@ export function parseProject(json: string): Project {
   if (parsed.base_sha !== undefined) {
     if (typeof parsed.base_sha !== "string" || !/^([a-f0-9]{40}|[a-f0-9]{64})$/.test(parsed.base_sha)) throw new Error("Invalid base revision.");
     result.base_sha = parsed.base_sha;
+  }
+  if (parsed.worktree_paths !== undefined) {
+    const paths = parsed.worktree_paths;
+    const files = new Set(result.files.map(file => file.path));
+    if (!result.base_sha || parsed.proposal || !Array.isArray(paths) || !paths.length ||
+      paths.length !== new Set(paths).size || !paths.every(path => files.has(path))) {
+      throw new Error("Working-copy changes must belong to the selected source and Git revision.");
+    }
+    result.worktree_paths = paths;
   }
   if (parsed.proposal) {
     const { title, command, additional_commands = [], added_paths = [], head_sha, excluded_changes, checkout, untracked_paths = [], omitted_untracked, omitted_manifests } = parsed.proposal;
@@ -85,6 +100,22 @@ export function parseProject(json: string): Project {
     result.proposal = { title, command, files, ...(additional_commands.length && { additional_commands }), ...(added_paths.length && { added_paths }),
       ...(head_sha && { head_sha }), ...(excluded_changes && { excluded_changes }), ...(checkout && { checkout }),
       ...(omitted_manifests && { omitted_manifests }), ...(untracked_paths.length && { untracked_paths }), ...(omitted_untracked && { omitted_untracked }) };
+  }
+  if (parsed.git_links !== undefined) {
+    const links = parsed.git_links;
+    const changed = new Set([...(result.worktree_paths ?? []), ...(result.proposal?.files.map(file => file.path) ?? [])]);
+    const original = new Map(result.files.map(file => [file.path, file.content]));
+    if (!result.base_sha || !links || typeof links !== "object" || Array.isArray(links) || Object.keys(links).length > 12 ||
+      Object.entries(links).some(([path, target]) => typeof target !== "string" || Object.hasOwn(links, target) ||
+        changed.has(path) || changed.has(target) || !original.has(path) || original.get(path) !== original.get(target))) {
+      throw new Error("Git link copies and their targets must match and stay read-only.");
+    }
+    if (Object.keys(links).length) result.git_links = links;
+  }
+  if (parsed.omitted_config_count !== undefined) {
+    const count = parsed.omitted_config_count;
+    if (!Number.isSafeInteger(count) || count < 0 || count > 1_000_000) throw new Error("Invalid count of excluded configuration files.");
+    result.omitted_config_count = count;
   }
   // Never import a trust flag, request identifier, endpoint or extra fields from disk.
   return result;
@@ -139,10 +170,11 @@ export function checkWarnings(paths: string[], commands: string[]) {
   const messages: string[] = [];
   if (paths.some(path => native.test(path)))
     messages.push("The bundled runner lacks Go, Java and Rust. Use repository CI for native checks.");
+  if (!commands.length) return messages;
   if (paths.some(path => /\.py$/i.test(path)) && !commands.some(value => /^(python3? -m pytest|pytest|ruff|mypy)\b/.test(value)))
-    messages.push("Python files changed. Confirm the selected script covers Python or add pytest.");
+    messages.push("Python files are in scope. Confirm the selected commands cover them or add a Python check.");
   if (paths.some(path => js.test(path)) && !commands.some(value => /^(npm|pnpm|node) /.test(value)))
-    messages.push("JavaScript or TypeScript files changed. Check the package scripts and add a Node check.");
+    messages.push("JavaScript or TypeScript files are in scope. Check the package scripts for a suitable Node command.");
   return messages;
 }
 

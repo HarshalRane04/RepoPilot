@@ -25,7 +25,7 @@ from app.services.runtime_secrets import effective_settings
 from app.services.sandbox import WORKSPACE_ROOT, SandboxRunner
 from app.services.security_envelope import redact_text, stable_json_hash
 from app.services.source_identity import current_index, source_identity
-from app.services.validation import command_for_working_directory, normalize_command
+from app.services.validation import authorized_invocations
 from app.services.workspace_evidence import recover_edits
 
 # A job may spend up to two minutes waiting for capacity plus two executing.
@@ -151,11 +151,7 @@ async def _inputs(db: AsyncSession, check: ValidationResult, test_paths: list[st
     directory = await asyncio.to_thread(_log_directory, record, check)
     if plan.plan_json.get("working_directory", directory) != directory:
         raise ValueError("The recorded directory differs from the approved plan.")
-    authorized = {
-        command_for_working_directory(normalize_command(cmd), working_directory=directory)
-        for cmd in plan.plan_json.get("commands_to_run", [])
-    }
-    if check.command not in authorized:
+    if check.command not in authorized_invocations(plan.plan_json.get("commands_to_run", []), directory):
         raise ValueError("The recorded command was not approved for this directory.")
     files = await asyncio.to_thread(read_snapshot, index)
     snapshot_hash = index.metadata_json["snapshot_sha256"]

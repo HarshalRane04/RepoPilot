@@ -73,6 +73,9 @@ class ImportProject(BaseModel):
     name: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$")
     base_sha: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
     files: list[SourceFile] = Field(min_length=1, max_length=MAX_FILES)
+    worktree_paths: list[str] = Field(default_factory=list, max_length=MAX_FILES)
+    git_links: dict[str, str] = Field(default_factory=dict, max_length=12)
+    omitted_config_count: int = Field(default=0, ge=0, le=1_000_000, strict=True)
     trusted: bool = False
     proposal: ProposedChange | None = None
     request_id: UUID | None = None
@@ -86,6 +89,21 @@ def local_project_blocker(config: Settings) -> str | None:
     if config.github_writes_enabled or config.embedding_source_transfer_enabled:
         return "Disable GitHub writes and embedding source transfer to use local snapshots."
     return None
+
+
+# Only exclude syntax with no credential value, or a version label in a Python
+# function signature. Keep scanning the rest of the line, including other defaults.
+_TOKEN_SYNTAX = re.compile(
+    r"""(?m)^([ \t]*(?:(?:async[ \t]+)?def[ \t]+\w+\([^\n#]*?[(, \t]))token(?=[ \t]*=[ \t]*["'](?:dev|alpha|beta|pre|rc|post|build)["'][ \t]*[,)])"""
+    r"""|^([ \t]*(?:if|elif|while|assert)[ \t]+)token(?=[ \t]*==[ \t]*(?:""|'')[ \t]*(?:[:#]|$))"""
+    r"""|^([ \t]*)((?:\w+_)?)token(?=[ \t]*=[ \t]*str\(\4token\)[ \t]*(?:#|$))"""
+)
+
+
+def _scan_input(path: str, content: str) -> str:
+    if not path.lower().endswith(".py"):
+        return content
+    return _TOKEN_SYNTAX.sub(r"\1\2\3\4label", content)
 
 
 def validate_files(files: list[SourceFile]) -> dict[str, str]:
@@ -117,9 +135,10 @@ def validate_files(files: list[SourceFile]) -> dict[str, str]:
         content = file.content
         if "\x00" in content or re.search(r"[\u202a-\u202e\u2066-\u2069]", content):
             raise ValueError(f"Binary or directional control characters in {name}. Use plain UTF-8 source.")
-        if redact_text(content) != content or re.search(
-            r"""(?ix)["']?(?:password|api[_-]?key|authorization|secret|token|private[_-]?key)["']?\s*:\s*["'][^"']+["']""",
-            content,
+        scanned = _scan_input(name, content)
+        if redact_text(scanned) != scanned or re.search(
+            r"""(?ix)["']?(?:password|api[_-]?key|authorization|secret|token|private[_-]?key)["']?\s*(?:=|:\s*["'])\s*[^\s,;]+""",
+            scanned,
         ):
             raise ValueError(f"Possible credentials in {name}. Remove them before importing.")
         nbytes = len(content.encode())
@@ -178,12 +197,33 @@ def _write_snapshot(files: dict[str, str]) -> Path:
     return destination
 
 
+def validate_git_copies(files: dict[str, str], links: dict[str, str], changed: set[str], base: str | None) -> None:
+    if not links:
+        return
+    if (not base or len(links) > 12 or set(links.values()) & links.keys()
+            or (links.keys() | set(links.values())) & changed
+            or any(name not in files or files.get(target) != files[name] for name, target in links.items())):
+        raise ValueError("Git copies require unchanged, matching source and target files from one Git revision.")
+
+
 async def index_snapshot(
-    db: AsyncSession, *, name: str, files: dict[str, str], base_sha: str | None = None, sample: bool = False
+    db: AsyncSession, *, name: str, files: dict[str, str], base_sha: str | None = None, sample: bool = False,
+    worktree_paths: list[str] | None = None, git_links: dict[str, str] | None = None,
+    omitted_config_count: int = 0,
 ) -> tuple[Repository, RepositoryIndex]:
     """Reuse identical snapshots. Only publish a repository after its entire index succeeds."""
     digest = stable_json_hash(files)
-    key = "local:" + stable_json_hash([name, digest, base_sha, sample])[:48]
+    paths = sorted(worktree_paths or [])
+    if paths and (not base_sha or len(set(paths)) != len(paths) or not set(paths) <= files.keys()):
+        raise ValueError("A Git working copy must name distinct files in this snapshot and include the base commit.")
+    # Dirty trees must remain distinguishable from a clean HEAD in plans, handoffs and reviews.
+    validate_git_copies(files, git_links or {}, set(paths), base_sha)
+    identity = [name, digest, base_sha, sample]
+    if git_links:
+        identity.append(git_links)
+    if omitted_config_count:
+        identity.append(omitted_config_count)
+    key = "local:" + stable_json_hash([*identity, paths] if paths else identity)[:48]
     await db.execute(insert(Installation).values(
         github_installation_id=key, account_name="local", permissions_json={"source": "sample" if sample else "snapshot"}
     ).on_conflict_do_nothing(index_elements=[Installation.github_installation_id]))
@@ -207,7 +247,8 @@ async def index_snapshot(
     try:
         result = await RepositoryIndexer().index_repository(
             db, repository_id=repo.id, commit=False, request=RepositoryIndexRequest(
-                source_path=str(destination), commit_sha=base_sha or digest, max_files=MAX_FILES, max_file_bytes=MAX_FILE_BYTES,
+                source_path=str(destination), commit_sha=digest if paths or git_links else (base_sha or digest),
+                max_files=MAX_FILES, max_file_bytes=MAX_FILE_BYTES,
             ),
         )
         if result.files_indexed != len(files) or not result.chunks_indexed:
@@ -215,6 +256,9 @@ async def index_snapshot(
         index = await db.get(RepositoryIndex, UUID(result.index_id))
         index.metadata_json = {
             **index.metadata_json, "snapshot_sha256": digest, "base_sha": base_sha, "sample": sample,
+            **({"worktree_paths": paths} if paths else {}),
+            **({"git_links": git_links} if git_links else {}),
+            **({"omitted_config_count": omitted_config_count} if omitted_config_count else {}),
         }
         await db.commit()
         return repo, index

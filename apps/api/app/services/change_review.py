@@ -1,6 +1,7 @@
 """Review and replay a developer's existing edits, independent of which editor produced them."""
 
 import asyncio
+import hashlib
 import json
 import re
 from collections.abc import Sequence
@@ -15,13 +16,14 @@ from app.db.models import AgentRun, AgentStep, ArtifactRecord, Issue, Plan, Repo
 from app.services.artifacts import ArtifactStore, ArtifactUnavailable
 from app.services.audit import record_audit
 from app.services.edit_intent import document_section_note, explicit_replacement
-from app.services.plan_contract import ORIGIN_FIELDS
+from app.services.plan_contract import ConnectedChange, ORIGIN_FIELDS
 from app.services.local_projects import (
     MAX_FILE_BYTES, MAX_FILES, MAX_SOURCE_BYTES, ProposedChange, SourceFile, read_snapshot, validate_files,
 )
 from app.services.policy import PolicyEngine
+from app.services.report_links import without_check_evidence
 from app.services.security_envelope import redact_text
-from app.services.source_identity import current_index, require_indexed_source, source_identity
+from app.services.source_identity import current_index, require_editable_paths, require_indexed_source, source_identity
 from app.services.tasks import create_task
 from app.services.validation import project_directory
 from app.services.workspace_evidence import snapshot_diff, text_snapshot
@@ -80,6 +82,28 @@ def _edit_sources(index: RepositoryIndex, paths: list[str]) -> dict[str, str]:
     return files
 
 
+def preview_connected(index: RepositoryIndex, change: ConnectedChange) -> tuple[dict[str, str], dict]:
+    """Rebuild the diff from the server-owned GitHub archive, including on approval and replay."""
+    if index.metadata_json.get("snapshot_sha256") or change.base_sha != index.commit_sha:
+        raise ValueError("The base commit differs from the connected index. Refresh the source or rebase your checkout.")
+    root = require_indexed_source(index)
+    edits = validate_files(change.files)
+    files = _edit_sources(index, list(edits))
+    if {path: hashlib.sha256(content.encode()).hexdigest() for path, content in files.items()} != change.before:
+        raise ValueError("A changed file does not match the indexed base. Verify the checkout and refresh the source.")
+    for path in edits:
+        target = root / path
+        if target.resolve() != target or target.is_symlink() or (path not in files and target.exists()):
+            raise ValueError("An edited path is unavailable or unsafe in the indexed source.")
+        if any(parent.is_file() for parent in target.parents if parent != root and parent.is_relative_to(root)):
+            raise ValueError("A proposed file would replace a directory or overlap an existing file.")
+    preview = preview_change(files, edits, change.added_paths)
+    preview["working_directory"] = "." if change.changed_tests else project_directory(
+        edits, lambda name: name in edits or (root / name).is_file(),
+    )
+    return files, preview
+
+
 def _exact_change(files: dict[str, str], replacement: dict) -> tuple[dict[str, str], dict]:
     path = replacement["path"]
     before = files.get(path)
@@ -101,7 +125,7 @@ def prepare_local_edit(
         return plan, {"execution_blocker": "Narrow the plan to one file or supply the edits you want checked."}
     files = _edit_sources(index, paths)
     snippets = [{"path": name, "content": content} for name, content in files.items()]
-    original = issue.body_text or issue.title
+    original = without_check_evidence(issue.body_text or issue.title)
     # A new replacement supersedes the old one. An invalid replacement must
     # never cause the previous edit to be silently executed.
     requested = instructions if re.search(r"\breplace\b|\breturns?\s+exactly\b|\bsection,\s*add\b", instructions, re.IGNORECASE) else original
@@ -146,7 +170,8 @@ async def propose_review(
         previous = await db.scalar(select(Plan).where(Plan.issue_id == issue.id).order_by(Plan.version.desc()).limit(1))
         stored = previous.plan_json.get("proposal", {}) if previous else {}
         if (
-            stored.get("patch_hash") != preview["patch_hash"]
+            not previous or previous.plan_json.get("source") != source_identity(index)
+            or stored.get("patch_hash") != preview["patch_hash"]
             or previous.plan_json.get("commands_to_run") != change.commands()
             or change.origin() != {key: stored[key] for key in ORIGIN_FIELDS if key in stored}
         ):
@@ -174,7 +199,9 @@ async def create_review_plan(
     preview: dict, actor: str, parent: Plan | None = None, identity: UUID | None = None,
 ) -> Plan:
     paths = sorted(file.path for file in change.files)
+    require_editable_paths(index, paths)
     plan_id = identity or uuid4()
+    connected = isinstance(change, ConnectedChange)
     plan = ImplementationPlan(
         issue_id=str(issue.id), plan_id=str(plan_id), summary="Verify the imported change without generating additional edits.",
         files_to_inspect=paths, files_to_modify=paths,
@@ -184,7 +211,8 @@ async def create_review_plan(
             "Compare the resulting patch to the reviewed diff.",
             *(f"Run {command} on a separate copy." for command in change.commands()),
         ],
-        risk_notes=["Only the supplied source and tests are included. Network access is disabled."],
+        risk_notes=["Runs on the indexed GitHub revision with the supplied edits. Publishing requires separate review."
+                    if connected else "Only the supplied source and tests are included. Network access is disabled."],
         rollback_plan="Discard the isolated copy. The original checkout stays unchanged.",
     )
     policy = PolicyEngine().evaluate_plan(plan)
@@ -206,7 +234,7 @@ async def create_review_plan(
         "working_directory": preview["working_directory"],
         **({"revision_parent_plan_id": str(parent.id)} if parent else {}),
         "proposal": {
-            "kind": "supplied",
+            "kind": "connected" if connected else "supplied",
             **change.origin(),
             **({"revised_from": selection} if selection else {}),
             "artifact_id": str(artifact.id), "sha256": artifact.sha256, "run_id": str(run.id),
@@ -282,15 +310,23 @@ async def load_change(db: AsyncSession, plan: Plan, *, show_scripts: bool = Fals
         raise ValueError("The original change is unavailable. Re-import the checkout.")
     try:
         raw = ArtifactStore().resolve_record(record).read_bytes()
-        change = ProposedChange.model_validate(json.loads(raw))
+        model = ConnectedChange if proposal.get("kind") == "connected" else ProposedChange
+        change = model.model_validate(json.loads(raw))
     except (ArtifactUnavailable, OSError, ValueError) as exc:
         raise ValueError("The original change failed verification. Re-import the checkout.") from exc
     edits = await asyncio.to_thread(validate_files, change.files)
-    files = await asyncio.to_thread(read_snapshot, index)
-    preview = await asyncio.to_thread(preview_change, files, edits, change.added_paths)
-    directory = project_directory(edits, lambda path: path in files or path in edits)
+    if isinstance(change, ConnectedChange):
+        files, preview = await asyncio.to_thread(preview_connected, index, change)
+        directory = preview["working_directory"]
+        if show_scripts:
+            files.update(await asyncio.to_thread(_edit_sources, index, [str(PurePosixPath(directory) / "package.json")]))
+    else:
+        files = await asyncio.to_thread(read_snapshot, index)
+        preview = await asyncio.to_thread(preview_change, files, edits, change.added_paths)
+        directory = project_directory(edits, lambda path: path in files or path in edits)
     if (
         plan.plan_json.get("working_directory", directory) != directory
+        or preview["changed_files"] != proposal["changed_files"]
         or preview["patch_hash"] != proposal["patch_hash"] or sorted(edits) != plan.plan_json["files_to_modify"]
         or change.commands() != plan.plan_json["commands_to_run"]
         or change.origin() != {key: proposal[key] for key in ORIGIN_FIELDS if key in proposal}

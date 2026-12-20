@@ -6,11 +6,12 @@ import {
 } from "lucide-react";
 import { post, request } from "../lib/http";
 import { useAction, useClock, useResource, useWorkspace } from "./data";
-import { can, formatDate, go, plain } from "./lib/workspace";
+import { can, go, plain } from "./lib/workspace";
 import {
-  currentNotes, feedback, fileDiff, pullDrafts, pullFromInput, pullStatus, savedLink, snapshotChecks,
+  currentNotes, feedback, fileDiff, pullDrafts, pullFromInput, savedLink, snapshotChecks,
   type PullDetail, type PullProgress, type ReadingList,
 } from "./lib/pulls";
+import { PullChecks } from "./work/pull-checks";
 import { FileReview, useReviewNotes, type ReviewChange } from "./work/file-review";
 import { Badge, Button, CopyButton, Dialog, Empty, ErrorBox, IconButton, Loading, Notice, Relative } from "./components/ui";
 
@@ -231,7 +232,7 @@ function Snapshot({ pull, path }: { pull: PullDetail; path: string }) {
         <MessageSquare size={15} />Notes<span>{pull.notes.length}</span>
       </a>
     </nav>
-    {show === "checks" ? <PullChecks pull={pull} /> :
+    {show === "checks" ? <PullChecks key={pull.id + ":" + pull.version} pull={pull} disabled={action.pending} /> :
       show === "notes" ? <PullNotes pull={pull} clear={file => update(file, { note: "" })} disabled={dirty || action.pending} /> :
         <div className="changes">
           <div className="review-summary">
@@ -275,29 +276,6 @@ function Snapshot({ pull, path }: { pull: PullDetail; path: string }) {
       </div>
     </Dialog>}
   </div>;
-}
-
-function PullChecks({ pull }: { pull: PullDetail }) {
-  const summary = snapshotChecks(pull);
-  const priority = { danger: 0, info: 1, muted: 2, positive: 3, accent: 4, warning: 5 };
-  const checks = pull.checks.map(check => ({ ...check, result: pullStatus(check.status) }))
-    .sort((a, b) => priority[a.result.tone] - priority[b.result.tone]);
-  return <section className="pull-checks">
-    <div className="review-summary">
-      <Badge tone={summary.tone}>{summary.label}</Badge>
-      <code>{pull.head.slice(0, 9)}</code>
-      <small>{formatDate(pull.fetched_at)}</small>
-      <div className="flex-spacer" />
-      <a className="text-link" href={pull.url + "/checks"} target="_blank" rel="noreferrer">View on GitHub <ExternalLink size={13} /></a>
-    </div>
-    <p>Results for the saved head commit only. Branch protection and merge eligibility are separate.</p>
-    {pull.warnings.map(message => <Notice key={message} tone="warning">{message}</Notice>)}
-    {checks.map((check, i) => <div className="pull-check" key={i}>
-      <Badge dot tone={check.result.tone}>{check.result.label}</Badge><span>{check.name}</span>
-      {check.run_id ? <a href={pull.url + "/checks?check_run_id=" + check.run_id}
-        target="_blank" rel="noreferrer" className="inline">Check run <ExternalLink size={12} /></a> : <small>Commit status</small>}
-    </div>)}
-  </section>;
 }
 
 function PullNotes({ pull, clear, disabled }: { pull: PullDetail; clear: (path: string) => void; disabled: boolean }) {

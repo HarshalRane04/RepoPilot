@@ -16,6 +16,31 @@ _BAD_LINK = "Paste a Linear issue, Slack channel message, GitHub issue, Jira Clo
 _FLAGS = re.IGNORECASE | re.ASCII
 
 
+_CHECK_LINK = re.compile(
+    r"https://github\.com/([a-z0-9][a-z0-9-]{0,38}/[a-z0-9_.-]{1,100})/pull/([1-9][0-9]{0,9})"
+    r"/checks(?:\?check_run_id=([1-9][0-9]{0,18}))?", _FLAGS,
+)
+_CHECK_BLOCK = re.compile(r"^--- GitHub check evidence ---\r?\n.*?(?:^--- End check evidence ---[ \t]*\r?$|\Z)", re.M | re.S)
+
+
+def check_reference(value: str | None) -> str | None:
+    """A check can identify a task. It is never an issue API request."""
+    match = _CHECK_LINK.fullmatch(value or "")
+    if match and match[1].rsplit("/", 1)[-1] not in {".", ".."}:
+        suffix = f"?check_run_id={match[3]}" if match[3] else ""
+        return f"https://github.com/{match[1].lower()}/pull/{match[2]}/checks{suffix}"
+    return None
+
+
+def task_reference_url(value: str) -> str:
+    return check_reference(value) or ReportLink.parse(value).url
+
+
+def without_check_evidence(text: str) -> str:
+    """Keep GitHub labels out of the deterministic command, scope and replacement parsers."""
+    return _CHECK_BLOCK.sub("", text)
+
+
 def _slack_timestamp(value: str) -> str:
     if not re.fullmatch(r"[1-9][0-9]{9}\.[0-9]{6}", value):
         raise ValueError("The Slack message timestamp is invalid. Copy the message link again.")
@@ -80,14 +105,24 @@ class ReportLink:
                 key = match[1].upper()
                 return cls("jira", f"https://{host}/browse/{key}", key, host, key)
         if host == "gitlab.com":
-            if match := re.fullmatch(rf"/({_PART}(?:/{_PART}){{1,6}})/-/issues/([1-9][0-9]{{0,9}})", path, _FLAGS):
+            if match := re.fullmatch(rf"/({_PART}(?:/{_PART}){{1,6}})/-/(?:issues|work_items)/([1-9][0-9]{{0,9}})", path, _FLAGS):
                 repo, number = match.groups()
-                return cls("gitlab", f"https://{host}{path}", f"{repo}#{number}", repo, number)
-        if re.fullmatch(rf"(?:{_SPACE}\.)?sentry\.io", host):
-            if match := re.fullmatch(r"/(?:organizations/[a-z0-9-]{1,64}/)?issues/([1-9][0-9]{0,19})", path, _FLAGS):
-                return cls("sentry", f"https://{host}{path}/", f"Sentry {match[1]}", host, match[1])
+                return cls("gitlab", f"https://{host}/{repo}/-/issues/{number}", f"{repo}#{number}", repo, number)
+        if match := re.fullmatch(rf"(?:{_SPACE}\.)?sentry\.io", host):
+            tenant = match[1]
+            if issue := re.fullmatch(rf"/(?:organizations/{_SPACE}/)?issues/([1-9][0-9]{{0,19}})", path, _FLAGS):
+                org, number = issue.groups()
+                org = org.lower() if org else None
+                if tenant and org and tenant != org:
+                    raise ValueError("The Sentry organization does not match the issue link.")
+                slug = org or tenant or ""
+                return cls("sentry", f"https://{host}{path}/", f"Sentry {number}", slug, number)
         raise ValueError(_BAD_LINK)
 
     @property
     def readable(self) -> bool:
-        return self.provider in {"linear", "slack", "github"}
+        return self.provider != "sentry" or bool(self.workspace)
+
+    @property
+    def public_read(self) -> bool:
+        return self.provider in {"github", "gitlab", "jira"}

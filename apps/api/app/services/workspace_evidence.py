@@ -248,10 +248,17 @@ def recover_edits(files: dict[str, str], patch: dict) -> dict[str, str]:
     """Restore a bounded change from durable evidence, never a worker's mutable copy."""
     if patch.get("origin") != "captured" or not patch.get("verified"):
         raise ValueError("A verified captured patch is required to continue editing.")
+    return replay_for_comparison(files, patch)
+
+
+def replay_for_comparison(files: dict[str, str], patch: dict) -> dict[str, str]:
+    """Reconstruct a verified proposal or capture for display, without authorizing a write."""
+    if patch.get("origin") not in {"proposed", "captured"} or not patch.get("verified"):
+        raise ValueError("Choose a verified proposal or tested patch.")
     diff = patch.get("diff") or ""
     changes = patch.get("changed_files") or []
     if not 1 <= len(changes) <= 5 or not diff or len(diff.encode("utf-8")) > MAX_DIFF_BYTES:
-        raise ValueError("Choose a captured change with one to five new or modified text files.")
+        raise ValueError("Choose a change with one to five new or modified text files.")
     blocks = re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE)
     if blocks[0] or len(blocks) != len(changes) + 1:
         raise ValueError("Incomplete change in the saved run.")

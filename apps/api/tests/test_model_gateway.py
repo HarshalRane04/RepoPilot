@@ -8,7 +8,7 @@ import httpx
 import pytest
 from pydantic import BaseModel
 from repopilot_contracts import LLMCallMode, LLMResponse, TokenUsage
-from repopilot_llm_client import extract_completion_cost, provider_catalog as package_provider_catalog
+from repopilot_llm_client import extract_completion_cost, reported_completion_cost, provider_catalog as package_provider_catalog
 
 from app.core.config import settings
 from app.db.models import AgentRun, LLMTrace
@@ -732,3 +732,54 @@ def test_native_provider_options_reach_the_completion_adapter():
     assert _extract_provider_completion_content(provider_id="cohere", payload={
         "message": {"content": [{"type": "text", "text": "ok"}]},
     }) == "ok"
+
+
+@pytest.mark.parametrize("usage,expected", [
+    ({}, None), ({"cost": 0}, 0), ({"cost": "0.001"}, 0.001),
+    ({"cost": "nan"}, None), ({"cost": -1}, None), ({"total_cost": "0"}, 0),
+])
+def test_provider_pricing_coverage_is_explicit_for_live_calls(usage, expected):
+    charge = reported_completion_cost(provider_id="openai", payload={"usage": usage})
+    assert charge == expected
+    run = AgentRun(id=uuid4(), state="WAIT_FOR_APPROVAL", total_tokens=0, total_cost=0.0)
+    db = FakeGatewayDb(run)
+    response = LLMResponse(
+        content="test", model="small", tokens=TokenUsage(prompt=120, completion=12, total=132),
+        mode=LLMCallMode.LIVE, cost=charge or 0, cost_reported=charge is not None,
+    )
+    asyncio.run(ModelGateway()._record_trace(
+        db, run_id=run.id, agent_name="planning", response=response, prompt_hash="test", provider_id="openai",
+    ))
+    trace = next(item for item in db.added if isinstance(item, LLMTrace))
+    assert trace.metadata_json == {"cost_reported": expected is not None, "usage_in": 120, "usage_out": 12}
+    assert run.total_tokens == 132 and run.total_cost == (expected or 0)
+
+
+def test_unexpected_adapter_failure_closes_progress_without_recording_response(monkeypatch):
+    from app.services.model_gateway import ModelProviderError
+
+    configure_mock_model(monkeypatch)
+    run = AgentRun(id=uuid4(), state="IMPLEMENT_PATCH", total_tokens=0, total_cost=0.0)
+    progress = SimpleNamespace(status="running")
+    committed = []
+    db = FakeGatewayDb(run)
+
+    async def start(*args):
+        return progress
+
+    async def fail(**kwargs):
+        raise RuntimeError("private fixture body")
+
+    async def commit():
+        committed.append(progress.status)
+
+    db.commit = commit
+    gateway = ModelGateway(report_progress=True)
+    monkeypatch.setattr(gateway, "_start_step", start)
+    monkeypatch.setattr(gateway, "_completion", fail)
+    with pytest.raises(ModelProviderError, match="unexpectedly") as failure:
+        asyncio.run(gateway.complete(db, run_id=run.id, agent_name="implementation_agent",
+                                    system_prompt="test", user_prompt="body"))
+    assert committed == ["failed"]
+    assert progress.error == str(failure.value) and "private" not in progress.error
+    assert progress.latency_ms >= 0

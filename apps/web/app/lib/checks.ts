@@ -3,7 +3,8 @@
 export type LogExcerpt = { start: number; end: number; line: number; text: string };
 
 const namedFailure = /^(?:FAILED |ERROR (?:collecting |\S+::)|FAIL\s|[×✖●]\s|not ok \d+|--- FAIL: |(?:.*\.(?:py|[cm]?[jt]sx?|rs|go|java))(?::\d+(?::\d+)?|\(\d+,\d+\))[: ]+.*(?:error|[A-Z]+\d{2,}))/i;
-const reason = /^(?:E\s+(?:assert\b|\w*(?:Error|Exception)\b)|(?:\w*(?:Error|Exception)|expected|received|actual|error TS\d+|fatal|panic|npm (?:error|ERR!))[:\s]|(?:\S+):\d+(?::\d+)?:\s*(?:\w*(?:Error|Exception)|[A-Z]+\d{2,}))/i;
+const reason = /^(?:E\s+(?:assert\b|\w*(?:Error|Exception)\b)|[\w.]*?(?:Error|Exception|InvalidOperation)(?::|$)|(?:expected|received|actual|error TS\d+|fatal|panic|npm (?:error|ERR!))[:\s]|(?:\S+):\d+(?::\d+)?:\s*(?:\w*(?:Error|Exception)|[A-Z]+\d{2,}))/i;
+const fixture = /^E\s+fixture \S+ not found/i;
 const location = /^(?:-->\s+|File ".+", line \d+|(?:at )?\S+\.\w+:\d+(?::\d+)?\b)/;
 
 export function failureExcerpts(log: string): LogExcerpt[] {
@@ -18,8 +19,8 @@ export function failureExcerpts(log: string): LogExcerpt[] {
   for (const raw of log.slice(start).split("\n")) {
     const plain = raw.slice(0, 500).replace(/\x1b\[[0-9;]*m/g, "").trim();
     const text = plain.length > 230 ? plain.slice(0, 230) + "…" : plain;
-    const group = namedFailure.test(plain) ? 0 : reason.test(plain) ? 1 : location.test(plain) ? 2 : -1;
-    if (group >= 0 && !seen.has(text) && groups[group].length < 6) {
+    const group = namedFailure.test(plain) ? 0 : reason.test(plain) || fixture.test(plain) ? 1 : location.test(plain) ? 2 : -1;
+    if (group >= 0 && !seen.has(text)) {
       groups[group].push({ start: offset, end: offset + raw.length, line, text });
       seen.add(text);
     }
@@ -28,7 +29,36 @@ export function failureExcerpts(log: string): LogExcerpt[] {
   }
   // Prefer the tool's own summary. Add context when it only names a file
   // (e.g. Jest's FAIL) or omits the corresponding assertion.
-  return groups.flat().slice(0, 4);
+  const examples = groups.flat();
+  if (examples.length <= 4) return examples;
+  const picks = new Set<LogExcerpt>();
+  for (const kind of [fixture, /^ERROR /, /^FAILED /]) {
+    const item = examples.find(row => kind.test(row.text));
+    if (item) picks.add(item);
+  }
+  const groupKey = (item: LogExcerpt) => item.text.startsWith("FAILED ") ? item.text.split("[", 1)[0] : item.text;
+  const covered = new Set([...picks].map(groupKey));
+  for (const item of examples) {
+    if (picks.size >= 4) break;
+    const key = groupKey(item);
+    if (!covered.has(key)) {
+      picks.add(item);
+      covered.add(key);
+    }
+  }
+  return [...new Set([...picks, ...examples])].slice(0, 4);
+}
+
+export function setupAdvice(command: string, output: string) {
+  if (!/^(?:python3? -m )?pytest(?: |$)/.test(command)) return "";
+  if (/^\s*E\s+fixture \S+ not found/im.test(output)) {
+    return "pytest could not find a fixture. Check that the snapshot includes conftest.py, its local helpers and any required plugins.";
+  }
+  if (/^ERROR (?:collecting |\S+::)/m.test(output)) {
+    return "pytest reported setup, collection or teardown errors. Check imported files, conftest.py and project dependencies before editing the code.";
+  }
+  if (/\bModuleNotFoundError:/.test(output)) return "A module was missing. Check your source selection and test dependencies.";
+  return "";
 }
 
 export function commandSummary(summary?: string | null) {

@@ -36,7 +36,7 @@ export function Composer({ first = false }: { first?: boolean }) {
   });
   const [context, setContext] = useState<SourceContext | null>(null);
   const hint = route.params.get("attach");
-  const [attaching, setAttaching] = useState(!!hint && !draft.referenceUrl);
+  const [attaching, setAttaching] = useState(!!hint);
   const [showHelp, setShowHelp] = useState(false);
   const [autoPlan, setAutoPlan] = useState(true);
   const text = useRef<HTMLTextAreaElement>(null);
@@ -209,7 +209,7 @@ export function Composer({ first = false }: { first?: boolean }) {
       {!pull && !candidate && repo && draft.prompt.length > 0 && (!valid && canPlan(repo)) && <p className="quiet">
         {title.length < 4 ? "Enter a title of at least four characters." : "Enter a description of at least eight characters."}
       </p>}
-      {attaching && <ReportDialog initial={candidate} hint={hint} preserveTitle={!!draft.title.trim()} attach={attach}
+      {attaching && <ReportDialog initial={candidate} hint={hint} current={attached} preserveTitle={!!draft.title.trim()} attach={attach}
         remaining={candidate || !draft.prompt.trimEnd() ? 8000 : Math.max(0, 7998 - draft.prompt.trimEnd().length)}
         close={closeSource} />}
       <ErrorBox error={action.error || sample.error || preview.error} />

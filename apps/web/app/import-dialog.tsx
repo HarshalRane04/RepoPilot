@@ -15,8 +15,8 @@ export default function ImportDialog() {
   const [project, setProject] = useState<Project | null>(null);
   const [original, setOriginal] = useState<Project | null>(null);
   const [picker, setPicker] = useState<Inventory | null>(null);
-  const [source, setSource] = useState<"worktree" | "staged" | "branch">("worktree");
-  const flag = { worktree: "--review", staged: "--staged", branch: "--base main" }[source];
+  const [source, setSource] = useState<"worktree" | "staged" | "branch" | "task">("worktree");
+  const flag = { task: "--worktree", worktree: "--review", staged: "--staged", branch: "--base main" }[source];
   const cli = `python3 scripts/repopilot.py /path/to/project ${flag} --output review.json`;
   const [trusted, trust] = useState(false);
   const [skipped, setSkipped] = useState(0);
@@ -87,17 +87,20 @@ export default function ImportDialog() {
         Select a subset before preview. Hidden files, dependencies, build output and unsupported formats are skipped.</p>
       <section className="import-cli">
         <div className="spread">
-          <h3><GitCompareArrows size={16} />Import a Git change</h3>
+          <h3><GitCompareArrows size={16} />Import from Git</h3>
           <div className="segments" role="group" aria-label="Change source">
+            <button aria-pressed={source === "task"} onClick={() => setSource("task")}>New task</button>
             <button aria-pressed={source === "worktree"} onClick={() => setSource("worktree")}>Working tree</button>
             <button aria-pressed={source === "staged"} onClick={() => setSource("staged")}>Staged</button>
             <button aria-pressed={source === "branch"} onClick={() => setSource("branch")}>Branch</button>
           </div>
         </div>
-        <p>From the RepoPilot directory, package up to five changed files. {source === "branch" ?
+        <p>From the RepoPilot directory, {source === "task" ?
+          <>use your working copy as the starting point, including local changes to tracked files. Add a new test with <code>--with-untracked test_name.py</code>.</> :
+          <>package up to five changed files. {source === "branch" ?
           <>Compare commits on your current branch since it diverged from <code>main</code>. Uncommitted edits stay out.</> :
           source === "staged" ? <>Compare the Git index with HEAD. Edits made after staging stay out.</> :
-          <>Compare tracked files on disk with HEAD. Include a new test without staging it by adding <code>--with-untracked test_name.py</code>.</>}</p>
+          <>Compare tracked files on disk with HEAD. Include a new test without staging it by adding <code>--with-untracked test_name.py</code>.</>}</>}</p>
         <pre>{cli}</pre>
         <p className="quiet small">For a monorepo, pass a project folder. Use <code>--projects</code> by itself to list sizes. Narrow the export with <code>--include</code> or <code>--exclude</code>.</p>
         <div className="actions">
@@ -108,6 +111,15 @@ export default function ImportDialog() {
     </> : <>
       <label className="field">Project name<input value={project.name} disabled={action.pending} maxLength={80}
         onChange={e => change({ ...project, name: e.target.value })} /></label>
+      {project.git_links && <Notice tone="info">
+        These helpers are regular files in the sandbox. Their Git targets also stay read-only. To change the selection, export again.
+        {Object.entries(project.git_links).map(([path, target]) => <p key={path}><code>{path} ← {target}</code></p>)}
+      </Notice>}
+      {!!project.omitted_config_count && <Notice tone="warning">The export skips {project.omitted_config_count} configuration {project.omitted_config_count === 1 ? "file" : "files"}. Test selection may differ from your checkout.</Notice>}
+      {project.worktree_paths && <Notice tone="info">
+        Start from <code>{project.base_sha?.slice(0, 10)}</code> with {project.worktree_paths.length} local {project.worktree_paths.length === 1 ? "edit" : "edits"} included.
+        The first check will use these files.
+      </Notice>}
       {project.proposal && <Notice tone="info"><strong>{project.proposal.title}</strong>
         <p>{project.proposal.files.length} changed · {project.proposal.added_paths?.length || 0} new</p>
         {profile && <p>Working directory · <code>{profile.directory === "." ? "Repository root" : profile.directory}</code></p>}
@@ -140,7 +152,8 @@ export default function ImportDialog() {
           } else if (original) {
             setSkipped(skipped - missing.length);
             const files = original.files.filter(f => project.files.includes(f) || missing.includes(f.path));
-            change({ ...project, files, base_sha: files.length === original.files.length ? original.base_sha : undefined });
+            change({ ...project, files, base_sha: files.length === original.files.length ? original.base_sha : undefined,
+              worktree_paths: files.length === original.files.length ? original.worktree_paths : undefined });
           }
         }}>{picker ? "Review selection with config" : "Restore config"}</button>
       </div>}
@@ -153,18 +166,18 @@ export default function ImportDialog() {
       {project.files.map(file => {
         const edit = project.proposal?.files.find(f => file.path === f.path);
         return <div key={file.path}>
-          <details><summary><code>{file.path}</code>{edit && <Badge tone="info">Edited</Badge>}</summary>
+          <details><summary><code>{file.path}</code>{project.worktree_paths?.includes(file.path) && <Badge tone="info">Local edit</Badge>}{edit && <Badge tone="info">Edited</Badge>}</summary>
             <pre>{file.content}</pre>
             {edit && <><strong>Edited copy</strong><pre>{edit.content}</pre></>}
           </details>
-          {!project.proposal && <IconButton icon={X} disabled={action.pending} label={"Remove " + file.path} onClick={() => {
+          {!project.proposal && !project.git_links && <IconButton icon={X} disabled={action.pending} label={"Remove " + file.path} onClick={() => {
             if (picker) {
               const selected = new Set(picker.selected);
               selected.delete(file.path);
               setPicker({ ...picker, selected });
             }
             setSkipped(skipped + 1);
-            change({ ...project, base_sha: undefined, files: project.files.filter(f => f !== file) });
+            change({ ...project, base_sha: undefined, worktree_paths: undefined, files: project.files.filter(f => f !== file) });
           }} />}
         </div>;
       })}</div>

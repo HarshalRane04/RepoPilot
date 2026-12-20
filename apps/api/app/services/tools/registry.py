@@ -44,6 +44,7 @@ from app.services.github_app import GitHubApiClient, GitHubIntegrationError
 from app.services.observability import ObservabilityService
 from app.services.planning import PlanningService, approved_plan_hash_matches, implementation_plan_from_db
 from app.services.policy import PolicyEngine
+from app.services.line_edits import LineEdit, replace_lines
 from app.services.repo_indexer import RepositoryIndexer
 from app.services.runtime_secrets import effective_settings
 from app.services.sandbox import SandboxRunner
@@ -166,6 +167,7 @@ class ApplyPatchInput(WorkspacePathInput):
 
 
 class WriteFileInput(WorkspacePathInput):
+    create_only: bool = False
     path: str = Field(description="Repository-relative path already approved by the implementation plan.")
     content: str = Field(
         max_length=1_000_000,
@@ -174,6 +176,7 @@ class WriteFileInput(WorkspacePathInput):
 
 
 class ReplaceTextInput(WorkspacePathInput):
+    first_line: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)
     path: str = Field(description="Repository-relative path already approved by the implementation plan.")
     old_text: str = Field(
         min_length=1,
@@ -832,7 +835,11 @@ async def _workspace_write_file(db: AsyncSession, request: ToolCallRequest, payl
     path = _assert_safe_write_path(workspace, args.path)
     await _assert_plan_allows_write_path(db, run_id=request.run_id, relative_path=path.relative_to(workspace).as_posix())
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(args.content, encoding="utf-8")
+    try:
+        with path.open("x" if args.create_only else "w", encoding="utf-8") as output:
+            output.write(args.content)
+    except FileExistsError:
+        raise ValueError("This file exists. Use a unique replacement to preserve the rest of the file.") from None
     return {"path": path.relative_to(workspace).as_posix(), "bytes_written": len(args.content.encode("utf-8"))}
 
 
@@ -843,11 +850,24 @@ async def _workspace_replace_text(db: AsyncSession, request: ToolCallRequest, pa
     await _assert_plan_allows_write_path(db, run_id=request.run_id, relative_path=path.relative_to(workspace).as_posix())
     if not path.is_file():
         raise ToolBlocked(f"File not found: {args.path}")
-    text = path.read_text(encoding="utf-8")
-    count = text.count(args.old_text)
+    text = path.read_bytes().decode("utf-8")
+    if args.first_line is not None:
+        edit = LineEdit(path=args.path, start_line=args.first_line,
+                        end_line=args.first_line + args.old_text.count("\n"), replacement=args.new_text)
+        updated = replace_lines(text, edit, expected=args.old_text)
+        path.write_bytes(updated.encode("utf-8"))
+        return {"path": args.path, "replacements": 1, "start_line": edit.start_line, "end_line": edit.end_line}
+    # File snippets use LF. Preserve the existing file's line endings on disk.
+    crlf = "\r\n" in text and "\n" not in text.replace("\r\n", "")
+    old, new = args.old_text, args.new_text
+    if crlf:
+        old, new = (value.replace("\r\n", "\n").replace("\n", "\r\n") for value in (old, new))
+    count = text.count(old)
     if count != 1:
-        raise ToolBlocked(f"Expected exactly one match for old_text, found {count}.")
-    path.write_text(text.replace(args.old_text, args.new_text, 1), encoding="utf-8")
+        raise ValueError(f"Expected exactly one match for old_text, found {count}. Copy a unique excerpt from the current file.")
+    if old == new:
+        raise ValueError("Provide a replacement that changes the selected text.")
+    path.write_bytes(text.replace(old, new, 1).encode("utf-8"))
     return {"path": path.relative_to(workspace).as_posix(), "replacements": 1}
 
 
@@ -1279,25 +1299,10 @@ async def _assert_plan_allows_write_path(db: AsyncSession, *, run_id: UUID, rela
         raise ToolBlocked("Write requires a current approved plan hash.", block_type=ToolBlockType.APPROVAL_REQUIRED)
     implementation_plan = implementation_plan_from_db(plan)
     rel = PurePosixPath(relative_path.replace("\\", "/")).as_posix()
-    file_targets = {_plan_workspace_relative_path(path) for path in implementation_plan.files_to_modify}
-    test_targets = {_plan_workspace_relative_path(path) for path in implementation_plan.tests_to_add}
-    if rel in file_targets or rel in test_targets:
-        return
-    for target in test_targets:
-        if _looks_like_directory_target(target) and rel.startswith(f"{target.rstrip('/')}/"):
-            return
-    raise ToolBlocked(f"Write path is not approved by the plan: {rel}", block_type=ToolBlockType.POLICY_DENIED)
-
-
-def _plan_workspace_relative_path(path: str) -> str:
-    normalized = PurePosixPath(path.replace("\\", "/"))
-    return normalized.as_posix().rstrip("/")
-
-
-def _looks_like_directory_target(path: str) -> bool:
-    if not path:
-        return False
-    return path.endswith("/") or PurePosixPath(path).suffix == ""
+    # An old directory-shaped plan must not grant write access to every test.
+    targets = implementation_plan.files_to_modify + implementation_plan.tests_to_add
+    if rel not in targets or not PolicyEngine.is_file_target(rel):
+        raise ToolBlocked(f"Write path is not approved by the plan: {rel}", block_type=ToolBlockType.POLICY_DENIED)
 
 
 def _copy_ignore(_directory: str, names: list[str]) -> set[str]:

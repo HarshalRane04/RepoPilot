@@ -123,6 +123,11 @@ def command_for_working_directory(command: str, *, working_directory: str) -> st
     return shlex.join([argument.removeprefix(prefix) for argument in shlex.split(command)])
 
 
+def authorized_invocations(commands: Iterable[str], directory: str) -> set[str]:
+    """Match saved results against the exact commands the worker runs."""
+    return {command_for_working_directory(normalize_command(command), working_directory=directory) for command in commands}
+
+
 def normalize_command(command: str) -> str:
     normalized = " ".join(command.split())
     if normalized == "pytest" or normalized.startswith("pytest "):

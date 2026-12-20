@@ -4,7 +4,7 @@ import { categories, lines, orders, type FileOrder, type FileQuery, type breakdo
 type Props = {
   summary: ReturnType<typeof breakdown>;
   count: number;
-  viewed: number;
+  viewed: number | null;
   open: boolean;
   toggle: () => void;
   query: FileQuery;
@@ -50,7 +50,7 @@ export function FileBreakdown({ summary: { groups, total, gaps, recovered }, cou
         </>}
       </div>
       <button className="show-tree" aria-expanded={open} onClick={toggle}>
-        <Files size={14} />Files <span>{viewed}/{count} viewed</span><ChevronDown size={14} />
+        <Files size={14} />Files <span>{viewed === null ? count : `${viewed}/${count} viewed`}</span><ChevronDown size={14} />
       </button>
       <label className="review-order">
         <ArrowUpDown size={13} />

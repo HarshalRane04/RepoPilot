@@ -33,7 +33,7 @@ export function noteDrafts(
   };
 }
 
-export function filePatches(patch: Patch) {
+export function filePatches(patch: Pick<Patch, "diff" | "changed_files">) {
   const entries = patch.diff.split(/(?=^diff --git )/m);
   if (entries.length !== patch.changed_files.length || entries.some(raw => !raw.startsWith("diff --git "))) return null;
   return entries.map((raw, i) => {

@@ -1,10 +1,12 @@
+import { GitHubPicker } from "./components/github-picker";
 import { useState } from "react";
 import { ArrowRight, Box, ChevronRight, FileCode2, FolderGit2, Github, Plus, RefreshCw, Search, SearchCode, Upload } from "lucide-react";
 import type { RepositoryResponse, SourceContext, SourceFile } from "../lib/api";
-import { post } from "../lib/http";
+import { post, publicApiBaseUrl, request } from "../lib/http";
+import { connectedCommand } from "./lib/handoff";
 import { useAction, useClock, useQueue, useResource, useWorkspace } from "./data";
 import { can, canPlan, formatDate, go, linkToTask, repositoryName } from "./lib/workspace";
-import { Badge, Button, Dialog, Empty, ErrorBox, Loading, Notice, Pager, Relative, Status, Title } from "./components/ui";
+import { Badge, Button, CopyButton, Dialog, Empty, ErrorBox, Loading, Notice, Pager, Relative, Status, Title } from "./components/ui";
 import { DownloadFile } from "./components/download";
 import { SourceResults } from "./components/context";
 import { latestRepositoryIndexTimestamp } from "./lib/operator-console-state";
@@ -16,7 +18,7 @@ function countLabel(count: number | undefined | null, name: string) {
 }
 
 function SourceLabel({ repo }: { repo: RepositoryResponse }) {
-  return <Badge>{repo.is_sample ? "Sample" : repo.snapshot ? "Snapshot" : repo.acquirable ? "GitHub App" :
+  return <Badge>{repo.is_sample ? "Sample" : repo.worktree_count ? "Working copy" : repo.snapshot ? "Snapshot" : repo.acquirable ? "GitHub App" :
     repo.source_mode === "local" ? "Local" : "OAuth"}</Badge>;
 }
 
@@ -52,7 +54,7 @@ function RepositoryList() {
   const canImport = !data.runtime.local_blocker && can(data.user.role, "admin");
   return <div className="page repos">
     <Title title="Repositories" description={lastIndexed ? `Last indexed ${formatDate(lastIndexed)}` : "Select a source revision for planning, checks and review."}
-      actions={<><a href="#settings/github" className="btn"><Github size={15} />Connect GitHub</a><ImportButton /></>} />
+      actions={<><GitHubPicker /><ImportButton /></>} />
     {route.params.get("github") === "connected" && <Notice tone="positive">Signed in. Check GitHub App access before fetching source.</Notice>}
     {data.runtime.local_blocker && <p className="quiet">{data.runtime.local_blocker}</p>}
     <div className="filter-line">
@@ -95,6 +97,8 @@ function Repository({ id }: { id: string }) {
   const [query, search] = useState("");
   const [context, show] = useState<SourceContext>();
   const [fetching, confirm] = useState(false);
+  const [checkout, review] = useState(false);
+  const acquisition = useAction();
   const [ref, changeRef] = useState("");
   const [offset, change] = useState(0);
   const tab = route.params.get("tab") === "files" ? "files" : "overview";
@@ -105,18 +109,21 @@ function Repository({ id }: { id: string }) {
   const ready = canPlan(repo);
   const draft = repo.snapshot && tab === "overview" && repo.index_id ? restoreEdits(editorKey(data.user.username, repo.index_id)) : null;
   const canWrite = can(data.user.role, "write");
-  const acquire = () => action.run(async () => {
+  const acquire = () => acquisition.run(async () => {
     confirm(false);
-    await post(`/repos/${repo.id}/acquire`, { ref: ref.trim() || null });
+    await request(`/repos/${repo.id}/acquire`, { method: "POST", body: { ref: ref.trim() || null }, timeout: 600_000 });
     show(undefined);
     await refresh(`/repos/${id}`);
     notify("Acquired and indexed source.");
   });
   return <div className="page repo-detail">
     <Title title={repositoryName(repo)} actions={<>
-      {repo.acquirable && canWrite && <Button icon={RefreshCw} loading={action.pending} onClick={() => confirm(true)}>
+      {repo.acquirable && canWrite && <Button icon={RefreshCw} loading={acquisition.pending} onClick={() => confirm(true)}>
         {ready ? "Refresh source" : "Fetch & index"}</Button>}
       {repo.snapshot && <DownloadFile label="Original source" filename={repo.name + "-base.zip"} path={`/local/${repo.id}/source.zip`} />}
+      {repo.acquirable && ready && data.runtime.environment === "local" && data.user.role === "owner" &&
+        !data.user.github_user_id && <Button icon={FolderGit2} disabled={acquisition.pending}
+          onClick={() => review(true)}>Review checkout</Button>}
       {ready && canWrite && <a className="btn primary" href={`#new-task?repo=${repo.id}`}><Plus size={15} />New task</a>}
     </>} />
     <div className="repo-info">
@@ -125,7 +132,12 @@ function Repository({ id }: { id: string }) {
       <code title={repo.last_indexed_sha || ""}>{repo.last_indexed_sha?.slice(0, 10)}</code>
       <span>{repo.language}</span><span>{countLabel(repo.indexed_file_count, "file")}</span><span>{countLabel(repo.test_file_count, "test file")}</span>
     </div>
-    <ErrorBox error={api.error || action.error} />
+    <ErrorBox error={api.error || acquisition.error || action.error} />
+    {checkout && <ConnectedCheckout repo={repo} close={() => review(false)} />}
+    {acquisition.pending ? <Notice tone="info"><span role="status">Downloading and indexing <strong>{ref.trim() || repo.default_branch}</strong> from GitHub.
+      Larger repositories can take several minutes.</span></Notice> :
+      !ready && repo.acquirable && canWrite && <Notice>Fetch <code>{repo.default_branch}</code> or select another revision to search code,
+        start a task or review a change from your checkout.</Notice>}
     {!ready && !repo.acquirable && <Notice tone="warning" action={repo.source_mode === "local" ? <ImportButton /> :
       <a className="btn" href="#settings/github">GitHub settings</a>}>
       {repo.source_mode === "local" ? "This entry has no usable index. Import a fresh copy to work on code." :
@@ -179,7 +191,12 @@ function Repository({ id }: { id: string }) {
             <div><dt>Embeddings</dt><dd>{repo.embedding_model || "—"}</dd></div>
             <div><dt>Fingerprint</dt><dd><code>{repo.content_fingerprint || "—"}</code></dd></div>
           </dl>
-          <p className="quiet">{repo.snapshot ? (repo.base_sha ? "Base commit" : "Snapshot digest") : "Indexed commit"}</p>
+          {repo.git_links && <details><summary>{countLabel(Object.keys(repo.git_links).length, "read-only Git helper")}</summary>
+            {Object.entries(repo.git_links).map(([name, target]) => <p key={name}><code>{name} ← {target}</code></p>)}
+          </details>}
+          {!!repo.omitted_config_count && <p className="warning ink">{countLabel(repo.omitted_config_count, "config file")} excluded · test selection may differ</p>}
+          {!!repo.worktree_count && <p>Includes {countLabel(repo.worktree_count, "local change")} on top of <code>{repo.base_sha?.slice(0, 10)}</code>.</p>}
+          <p className="quiet">{repo.snapshot ? (repo.base_sha && !repo.worktree_count && !repo.git_links ? "Base commit" : "Snapshot digest") : "Indexed commit"}</p>
           <code>{repo.last_indexed_sha || "—"}</code>
         </section>
         {repo.snapshot && <p className="quiet">This is a fixed snapshot. Import a fresh copy to change the base. Local edits run on a separate copy.</p>}
@@ -192,4 +209,26 @@ function Repository({ id }: { id: string }) {
         <Button variant="primary" onClick={acquire}>Fetch & index</Button></div>
     </Dialog>}
   </div>;
+}
+
+function ConnectedCheckout({ repo, close }: { repo: RepositoryResponse; close: () => void }) {
+  const [staged, setStaged] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const command = connectedCommand(repo.id, publicApiBaseUrl(), window.location.origin, staged, focused);
+  return <Dialog title="Review changes from Git" close={close}>
+    <p>Start at <strong>{repositoryName(repo)}</strong> on <code>{repo.last_indexed_sha?.slice(0, 10)}</code>. RepoPilot verifies your base and replays only the files you select on a separate copy.</p>
+    <div className="segments" role="group" aria-label="Checkout source">
+      <button aria-pressed={!staged} onClick={() => setStaged(false)}>Working tree</button>
+      <button aria-pressed={staged} onClick={() => setStaged(true)}>Staged</button>
+    </div>
+    <label className="inline"><input type="checkbox" checked={focused} onChange={e => setFocused(e.target.checked)} />
+      Run only changed Python tests from the repository root</label>
+    {command ? <>
+      <div className="spread"><strong>Preview locally</strong><CopyButton value={command} label="Copy command" /></div>
+      <pre>{command}</pre>
+      <p>Run this from the RepoPilot folder. Replace <code>/path/to/repo</code> with the Git root.
+        {staged ? " Later unstaged edits stay out." : <> Use <code>--with-untracked PATH</code> for a new file.</>}</p>
+      <p>Check for private data, then add <code>--send</code> to submit up to five files and their base hashes for approval. Running checks and publishing a draft are separate decisions.</p>
+    </> : <Notice tone="warning">Open the workspace on localhost to connect a checkout.</Notice>}
+  </Dialog>;
 }

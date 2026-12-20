@@ -138,3 +138,9 @@
   .view-create { flex-wrap: wrap; }
   .view-create input { flex-basis: 150px; }
 }
+
+.github-candidates { border: 1px solid var(--line); max-height: min(48dvh, 490px); overflow: auto; border-radius: 8px; }
+.github-candidates > div { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 12px; }
+.github-candidates > div + div { border-top: 1px solid var(--line); }
+.github-candidates .identity { display: grid; gap: 3px; overflow-wrap: anywhere; }
+.github-candidates small { color: var(--secondary); }

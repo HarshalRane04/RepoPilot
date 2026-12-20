@@ -53,6 +53,14 @@ test("the editor suggests the owning project's command and flags changes to two 
   assert.equal(proposedCheck(files, [source("README.md")]).directory, ".");
 });
 
+test("an investigation with no command cannot have a coverage mismatch", async () => {
+  const { checkWarnings } = await import("./import.ts");
+  assert.deepEqual(checkWarnings(["scripts/security_scanner_snapshot.py", "web/check.ts"], []), []);
+  assert.match(checkWarnings(["service.go"], [])[0], /runner lacks Go/);
+  assert.match(checkWarnings(["report.ts"], ["pytest"])[0], /Node command/);
+  assert.deepEqual(checkWarnings(["scanner.py"], ["ruff check ."]), []);
+});
+
 test("mixed imports retain the ordered suite and reject aliases, duplicates and arbitrary commands", async () => {
   const { checkWarnings, sameChecks, parseProject } = await import("./import.ts");
   const files = ["package.json", "quote.py", "site.test.cjs"].map(path => ({ path, content: "original" }));

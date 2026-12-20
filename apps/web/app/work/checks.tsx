@@ -1,6 +1,6 @@
 import dynamic from "next/dynamic";
 import { useState } from "react";
-import { CheckCircle2, ChevronRight, CircleX, FileCode2, FileTerminal, GitPullRequest, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
+import { CheckCircle2, ChevronRight, CircleX, FileCode2, FileTerminal, GitPullRequest, Plug, RefreshCw, ShieldCheck, Terminal } from "lucide-react";
 import type { Review } from "../../lib/api";
 import { post } from "../../lib/http";
 import { useAction, useResource, useWorkspace } from "../data";
@@ -19,11 +19,13 @@ import { ShareUpdate } from "./share-update";
 import { Comparison } from "./comparison";
 import { useDesk } from "./desk";
 
+const AgentHandoff = dynamic(() => import("../agent-handoff"));
 const EditTask = dynamic(() => import("../snapshot-editor").then(module => module.EditTask), { loading: () => <Loading /> });
 
 export function Checks({ review }: { review: Review }) {
   const { issue, task, link, writable } = useDesk();
   const { data } = useWorkspace();
+  const [connect, setConnect] = useState(false);
   const [fix, setFix] = useState<{ check: Review["checks"][number]; references: SourceRef[] }>();
   const repo = repositoryFor(data.repositories, task.repository_id);
   const patch = review.patch;
@@ -39,6 +41,9 @@ export function Checks({ review }: { review: Review }) {
       run: review.run_id, hash: patch.patch_hash, command: fix.check.command, references: fix.references,
     }} context={<CheckRow check={fix.check} runId={review.run_id} digest={patch.patch_hash} collapsed />} />
   </div>;
+  const repairable = canFix && task.state === "FAILED" && task.dispatch === "failed" &&
+    data.user.role === "owner" && data.user.mode === "local-dev-header-auth" && !data.user.github_user_id &&
+    review.checks.find(check => check.current && check.status === "failed" && check.backend === "remote" && !!check.artifact_id);
   const { validation, scan, findings } = review;
   // The API lists recent results first. Read this patch in execution order.
   const checks = review.checks.filter(c => c.current).reverse().concat(review.checks.filter(c => !c.current));
@@ -47,6 +52,7 @@ export function Checks({ review }: { review: Review }) {
   const evidence = evidenceFor(review);
   return <div className="split-detail checks-page">
     <article className="plan-content">
+      {connect && repairable && <AgentHandoff task={task} close={() => setConnect(false)} />}
       <header><h2>Validation</h2><Badge tone={eventTone(evidence.validation.state)} dot>{evidence.validation.label}</Badge></header>
       {review.patch && <p className="quiet small">Evidence for <a className="text-link mono" href={link("changes")}>{review.patch.patch_hash.slice(0, 12)}</a>
         {" · "}{validation.passed} of {checkCount(review)} {checkCount(review) === 1 ? "check" : "checks"} passed
@@ -61,6 +67,7 @@ export function Checks({ review }: { review: Review }) {
           digest={check.current ? patch?.patch_hash : undefined}
           tests={check.current ? check.regression_tests : undefined}
           single={validation.total === 1}
+          connect={repairable && check.id === repairable.id ? () => setConnect(true) : undefined}
           compare={compare && check.backend === "remote" && !!check.artifact_id}
           repair={canFix && check.current && ["failed", "blocked"].includes(check.status) ? references => setFix({ check, references }) : undefined} />)}
         {pending.map((name, i) => <div className="pending-check" key={i}><Terminal size={15} /><code>{name}</code>
@@ -97,7 +104,8 @@ export function Checks({ review }: { review: Review }) {
   </div>;
 }
 
-function CheckRow({ check, runId, digest, repair, compare, tests, collapsed, single }: {
+function CheckRow({ check, runId, digest, repair, connect, compare, tests, collapsed, single }: {
+  connect?: () => void;
   check: Review["checks"][number]; runId: string; digest?: string; repair?: (refs: SourceRef[]) => void; compare?: boolean; tests?: string[]; collapsed?: boolean; single?: boolean;
 }) {
   const [open, setOpen] = useState(!collapsed && check.current && (single || check.status === "failed" || check.status === "blocked" || !!check.comparison || !!check.regression || !!tests?.length));
@@ -128,7 +136,8 @@ function CheckRow({ check, runId, digest, repair, compare, tests, collapsed, sin
           {check.summary && " · " + commandSummary(check.summary)}
           {count && " · " + count}
           {directory && directory !== "." && <> · <code title="Check directory">{directory}/</code></>}</p>
-        {repair && !stale && <Button icon={FileCode2} onClick={() => repair(checkReferences(output, directory || undefined))}>{failed ? "Fix this patch" : "Edit patch & checks"}</Button>}
+        <div className="actions">{connect && !stale && <Button icon={Plug} onClick={connect}>Repair with agent</Button>}
+        {repair && !stale && <Button icon={FileCode2} onClick={() => repair(checkReferences(output, directory || undefined))}>{failed ? "Fix this patch" : "Edit patch & checks"}</Button>}</div>
       </div>
       {log.isLoading && <Loading>Fetching command output…</Loading>}
       <ErrorBox error={log.error} retry={() => log.mutate()} />

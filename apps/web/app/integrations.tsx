@@ -1,11 +1,11 @@
-import { ArrowRight, ChevronRight, CodeXml, GitPullRequest, Link2, Terminal, Unplug } from "lucide-react";
+import { ArrowRight, ChevronRight, CodeXml, GitPullRequest, Terminal, Unplug } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useState } from "react";
 import { request } from "../lib/http";
 import { useAction, useResource, useWorkspace } from "./data";
 import { Badge, Button, Dialog, ErrorBox, Notice, Title } from "./components/ui";
 import { SourceIcon } from "./components/report-link";
-import { names, type Connections } from "./lib/reports";
+import { names, publicReader, type Connections, type Reader } from "./lib/reports";
 import { can } from "./lib/workspace";
 
 import type { AgentClient } from "./lib/handoff";
@@ -14,14 +14,17 @@ const AgentHandoff = dynamic(() => import("./agent-handoff"));
 const readers = [
   { id: "linear", text: "Start a task with the issue title, description and a link to the original.", action: "Attach issue" },
   { id: "slack", text: "Select one message or thread reply from a channel your bot can read.", action: "Attach message" },
-  { id: "github", text: "Bring a public issue into a task or inspect a pull request and its checks.", action: "Attach issue" },
+  { id: "github", text: "Read a public issue or use your GitHub App for a connected repository.", action: "Attach issue" },
+  { id: "gitlab", text: "Preview a GitLab.com issue from a project or subgroup.", action: "Attach issue" },
+  { id: "jira", text: "Bring the summary and description of a Jira Cloud issue into your draft.", action: "Attach issue" },
+  { id: "sentry", text: "Start from the issue title, event count and last occurrence. Event payloads stay in Sentry.", action: "Attach issue" },
 ] as const;
 
 export default function Integrations() {
   const { data, open, notify, offline } = useWorkspace();
   const access = useResource<Connections>("/integrations");
   const [client, setClient] = useState<AgentClient>();
-  const [remove, setRemove] = useState<"linear" | "slack">();
+  const [remove, setRemove] = useState<Reader>();
   const action = useAction();
   const write = can(data.user.role, "write");
 
@@ -43,13 +46,13 @@ export default function Integrations() {
       <p>Paste one link. Review the text before adding it to your draft. RepoPilot never posts a reply.</p>
       {readers.map(({ id, text, action }) => {
         const current = id !== "github" && access.data?.[id];
-        const linkOnly = id !== "github" && !access.data?.local_owner;
+        const linkOnly = !publicReader(id) && !access.data?.local_owner;
         return <div key={id} className="connector">
           <div className="connector-icon"><SourceIcon provider={id} size={22} /></div>
           <div>
             <h3>{names[id]}
               {current ? <Badge tone="positive" dot>Credential saved</Badge>
-                : <Badge>{id === "github" ? "Public access" : !access.data ? "Link" : linkOnly ? "Links only" : "Optional key"}</Badge>}
+                : <Badge>{publicReader(id) ? "Public access" : !access.data ? "Link" : linkOnly ? "Links only" : "Key required for text"}</Badge>}
             </h3>
             <p>{linkOnly && access.data ? "Add a reference link and select the details to paste into the task." : text}</p>
           </div>
@@ -60,14 +63,8 @@ export default function Integrations() {
           </div>
         </div>;
       })}
-      <div className="connector">
-        <div className="connector-icon"><Link2 size={21} /></div>
-        <div><h3>Jira Cloud, GitLab.com and Sentry <Badge>Links only</Badge></h3>
-          <p>Keep a reference to the original report without granting an API key.</p></div>
-        {write && <a href="#new-task?attach=link" className="btn">Attach link <ChevronRight size={14} /></a>}
-      </div>
-      {access.data?.local_owner && <Notice>For Slack and Linear, enter a read credential after checking a link.
-        You can use it once or save it encrypted on this installation.</Notice>}
+      {access.data?.local_owner && <Notice>Public previews need no key. For private reports, enter a read credential after checking the link.
+        You can use it once or save it encrypted for that workspace.</Notice>}
     </section>
     <section className="connector-group">
       <h2>Coding agents</h2>

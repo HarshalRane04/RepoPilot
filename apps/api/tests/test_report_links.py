@@ -158,7 +158,7 @@ def test_public_issue_never_receives_credentials_or_trusts_a_pull():
         fetch(GITHUB, lambda req: httpx.Response(200, json={"number": 35, "html_url": GITHUB + "0"}))
 
 
-@pytest.mark.parametrize(("link", "wrong"), [(SLACK, KEY), (LINEAR, TOKEN), (GITHUB, KEY), ("https://sky.atlassian.net/browse/PAGE-4", "")])
+@pytest.mark.parametrize(("link", "wrong"), [(SLACK, KEY), (LINEAR, TOKEN), (GITHUB, KEY), ("https://sky.atlassian.net/browse/PAGE-4", TOKEN)])
 def test_no_misrouted_credentials(link, wrong):
     with pytest.raises(ReportError) as error:
         fetch(link, lambda req: pytest.fail("Unexpected network access"), wrong)
@@ -233,3 +233,205 @@ def test_private_reads_not_available_outside_the_local_owner(local_user, monkeyp
     assert result.status_code == 422 and TOKEN not in result.text
     monkeypatch.setattr(settings, "dev_header_auth_enabled", False)
     assert local_user.get("/integrations").status_code == 401
+
+
+JIRA = "https://sky.atlassian.net/browse/PAGE-4"
+GITLAB = "https://gitlab.com/team/sub/kit/-/issues/123"
+SENTRY = "https://sky.sentry.io/issues/222/"
+JIRA_TOKEN = "ATATT" + "demo" * 12
+GITLAB_TOKEN = "glpat-" + "demo" * 8
+SENTRY_TOKEN = "sntryu_" + "demo" * 10
+SITE = "02c1306e-b664-4652-baa4-f115ddd68a90"
+
+
+@pytest.mark.parametrize("token", ["", GITLAB_TOKEN])
+def test_gitlab_subgroup_issue_matches_current_work_item_permalink(token):
+    current = GITLAB.replace("issues", "work_items")
+    assert ReportLink.parse(current).url == GITLAB
+
+    def request(req):
+        assert str(req.url) == "https://gitlab.com/api/v4/projects/team%2Fsub%2Fkit/issues/123"
+        assert req.headers.get("private-token", "") == token
+        assert "Authorization" not in req.headers
+        return httpx.Response(200, json={
+            "iid": 123, "web_url": current, "state": "closed", "title": "Test report",
+            "description": "A\nB " + GITLAB_TOKEN, "author": {"name": "not included"},
+        })
+
+    data = fetch(GITLAB, request, token)
+    assert data["state"] == "closed" and data["text"].startswith("A\nB")
+    assert "not included" not in str(data) and GITLAB_TOKEN not in str(data)
+
+
+@pytest.mark.parametrize("payload", [
+    {"iid": 124, "web_url": GITLAB}, {"iid": 123, "web_url": GITLAB.replace("team", "other")},
+    {"iid": 123, "web_url": "https://gitlab.example.com/a/b/-/issues/123"},
+])
+def test_wrong_work_item_is_rejected(payload):
+    with pytest.raises(ReportError, match="exact report"):
+        fetch(GITLAB, lambda req: httpx.Response(200, json=payload))
+
+
+@pytest.mark.parametrize("token", ["", JIRA_TOKEN])
+def test_jira_reads_only_approved_fields_and_omits_rich_object_attributes(token):
+    import base64
+
+    calls = []
+
+    def jira(req):
+        calls.append(req.url.host)
+        if req.url.path == "/_edge/tenant_info":
+            assert req.url.host == "sky.atlassian.net" and "Authorization" not in req.headers
+            return httpx.Response(200, json={"cloudId": SITE})
+        assert req.url.params["fields"] == "summary,description,status,updated"
+        route = "/rest/api/3/issue/PAGE-4"
+        if token:
+            assert req.url.host == "api.atlassian.com" and req.url.path == "/ex/jira/" + SITE + route
+            basic = base64.b64encode(("dev@example.com:" + JIRA_TOKEN).encode()).decode()
+            assert req.headers["Authorization"] == "Basic " + basic
+        else:
+            assert req.url.host == "sky.atlassian.net" and req.url.path == route
+            assert "Authorization" not in req.headers
+        return httpx.Response(200, json={
+            "key": "PAGE-4", "id": "22", "self": "https://sky.atlassian.net/rest/api/3/issue/22",
+            "fields": {"summary": "Test issue", "status": {"name": "Ready"}, "description": {
+                "type": "doc", "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "First"}]},
+                    {"type": "media", "attrs": {"url": "https://example.net/private"}},
+                    {"type": "codeBlock", "content": [{"type": "text", "text": "Second"}]},
+                ],
+            }},
+        })
+
+    data = asyncio.run(read_report(
+        ReportLink.parse(JIRA), token, email="dev@example.com" if token else "", transport=httpx.MockTransport(jira),
+    ))
+    assert data["text"] == "First\nSecond" and data["state"] == "Ready"
+    assert calls == ["sky.atlassian.net"] + (["api.atlassian.com"] if token else [])
+
+
+@pytest.mark.parametrize("cloud", ["../project", "bad-token", SITE + "/path", None])
+def test_jira_never_sends_credentials_if_site_lookup_fails(cloud):
+    def request(req):
+        assert "authorization" not in req.headers and req.url.path == "/_edge/tenant_info"
+        return httpx.Response(200, json={"cloudId": cloud})
+
+    with pytest.raises(ReportError, match="verify"):
+        asyncio.run(read_report(
+            ReportLink.parse(JIRA), JIRA_TOKEN, email="dev@example.com", transport=httpx.MockTransport(request),
+        ))
+
+
+@pytest.mark.parametrize("permalink", [SENTRY, "https://sentry.io/organizations/sky/issues/222/", "https://sentry.io/sky/web/issues/222/"])
+def test_sentry_summary_omits_events_and_personal_data(permalink):
+    def request(req):
+        assert str(req.url) == "https://sentry.io/api/0/organizations/sky/issues/222/"
+        assert req.headers["authorization"] == "Bearer " + SENTRY_TOKEN
+        return httpx.Response(200, json={
+            "id": "222", "permalink": permalink, "shortId": "APP-77", "count": "21", "title": "IndexError",
+            "status": "resolved", "lastSeen": "2026-03-01T00:00:00Z", "metadata": {"value": "not included"},
+            "user": {"email": "dev@example.com"}, "latestEvent": {"extra": "not included"},
+        })
+    data = fetch(SENTRY, request, SENTRY_TOKEN)
+    assert data == {"title": "IndexError", "text": "APP-77 · 21 events", "truncated": False,
+                    "state": "resolved", "updated": "2026-03-01T00:00:00Z"}
+
+
+def test_sentry_requires_an_unambiguous_organization_and_issue():
+    with pytest.raises(ValueError):
+        ReportLink.parse("https://sky.sentry.io/organizations/other/issues/222/")
+    assert not ReportLink.parse("https://sentry.io/issues/222/").readable
+    for link in [SENTRY.replace("sky", "other"), SENTRY.replace("222", "223"), "https://other.io/sky/web/issues/222/"]:
+        with pytest.raises(ReportError, match="exact report"):
+            fetch(SENTRY, lambda req, url=link: httpx.Response(200, json={"id": 222, "permalink": url}), SENTRY_TOKEN)
+
+
+@pytest.mark.parametrize("url,key", [(GITHUB, JIRA_TOKEN), (GITLAB, SENTRY_TOKEN), (JIRA, GITLAB_TOKEN), (SENTRY, TOKEN)])
+def test_credentials_never_cross_providers(url, key):
+    with pytest.raises(ReportError) as exc:
+        fetch(url, lambda req: pytest.fail("Unexpected network access"), key)
+    assert exc.value.status == 422 and key not in str(exc.value)
+
+
+@pytest.mark.parametrize("provider,link,key,other", [
+    ("gitlab", GITLAB, GITLAB_TOKEN, GITLAB.replace("sub", "other")),
+    ("jira", JIRA, JIRA_TOKEN, JIRA.replace("sky", "other")),
+    ("sentry", SENTRY, SENTRY_TOKEN, SENTRY.replace("sky", "other")),
+    ("linear", LINEAR, KEY, LINEAR.replace("sky", "other")),
+    ("slack", SLACK, TOKEN, SLACK.replace("sky", "other")),
+])
+def test_scope_secret_to_successful_read_and_prefer_anonymous_public_access(local_user, monkeypatch, tmp_path, provider, link, key, other):
+    read = AsyncMock(return_value={"text": "Receipt"})
+    monkeypatch.setattr(integrations, "read_report", read)
+    endpoint = "/integrations/read"
+    data = {"provider": provider, "url": link}
+    credentials = {"credential": key, "remember": True}
+    if provider == "jira":
+        credentials["email"] = "dev@example.com"
+    assert local_user.post(endpoint, json={**data, **credentials}, headers={"X-RepoPilot-Intent": "save-reader"}).is_success
+    encrypted = (tmp_path / "store.json").read_text()
+    assert key not in encrypted and "dev@example.com" not in encrypted
+    assert local_user.get("/integrations").json()[provider]
+    saved = {**data, "use_saved": True}
+    assert local_user.post(endpoint, json=saved, headers={"X-RepoPilot-User": "guest"}).status_code == 403
+    assert local_user.post(endpoint, json={**saved, "url": other}).status_code == 422
+    assert read.await_count == 1
+    if provider in {"gitlab", "jira"}:
+        assert local_user.post(endpoint, json=data).is_success
+        read.assert_awaited_with(ReportLink.parse(link), "")
+    assert local_user.post(endpoint, json=saved).is_success
+    assert read.await_args.args[1] == key
+    assert read.await_args.kwargs == ({"email": "dev@example.com"} if provider == "jira" else {})
+    assert local_user.delete("/integrations/" + provider, headers={"X-RepoPilot-Intent": "remove-reader"}).status_code == 204
+    assert local_user.post(endpoint, json=saved).status_code == 422
+
+
+def test_github_app_issue_requires_a_connected_repo_and_explicit_local_owner(local_user, monkeypatch):
+    data = {"url": GITHUB, "provider": "github", "use_installation": True}
+    url = "/integrations/read"
+    get_token = AsyncMock(return_value="limited")
+    monkeypatch.setattr(integrations.GitHubAppTokenProvider, "create_installation_access_token", get_token)
+    monkeypatch.setattr(integrations, "_connected_repo", AsyncMock(return_value=None))
+    assert local_user.post(url, json=data).status_code == 403
+    monkeypatch.setattr(integrations, "_connected_repo", AsyncMock(return_value="App"))
+    assert local_user.post(url, json=data, headers={"X-RepoPilot-User": "member"}).status_code == 403
+    assert local_user.post(url, json={**data, "provider": "gitlab", "url": GITLAB}).status_code == 422
+    get_token.assert_not_awaited()
+    monkeypatch.setattr(integrations, "verified_installation", lambda _: "300")
+    read = AsyncMock(return_value={"text": "Report"})
+    monkeypatch.setattr(integrations, "read_report", read)
+    assert local_user.post(url, json=data).is_success
+    get_token.assert_awaited_once_with("300", issue_repository="App")
+    read.assert_awaited_once_with(ReportLink.parse(GITHUB), "", installation_token="limited")
+
+
+@pytest.mark.parametrize("status", [200, 404])
+def test_github_release_short_lived_issue_token_even_on_bad_response(status):
+    calls = []
+
+    def request(req):
+        calls.append(req.method)
+        assert req.headers["authorization"] == "Bearer limited"
+        if req.method == "DELETE":
+            assert str(req.url) == "https://api.github.com/installation/token"
+            return httpx.Response(204)
+        return httpx.Response(status, json={"number": 35, "html_url": GITHUB, "title": "Report"})
+
+    try:
+        asyncio.run(read_report(ReportLink.parse(GITHUB), installation_token="limited", transport=httpx.MockTransport(request)))
+    except ReportError as exc:
+        assert exc.status == status == 404
+    assert calls == ["GET", "DELETE"]
+
+
+def test_single_pr_check_is_a_task_reference_without_issue_reader_or_url_tracking():
+    root = "https://github.com/ORG/Code/pull/45/checks"
+    for link in (root, root + "?check_run_id=789"):
+        item = PromptSubmitRequest(title="Check result", prompt="Inspect the failed check.", reference_url=link)
+        assert item.reference_url == link.lower()
+        with pytest.raises(ValueError, match="Reviews"):
+            ReportLink.parse(link)
+    for link in (root + "?private=value", root + "?check_run_id=0", root + "?check_run_id=5&x=1",
+                 root.replace("Code", ".."), root.replace("github.com", "github.com.bad.invalid")):
+        with pytest.raises(ValueError):
+            PromptSubmitRequest(title="Check result", prompt="Inspect the failed check.", reference_url=link)

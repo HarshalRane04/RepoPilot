@@ -1,19 +1,26 @@
+import asyncio
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from repopilot_contracts import RepositoryIndexRequest
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import CodeChunk, Installation, Issue, Repository, RepositoryIndex
+from app.api.routes.integrations import is_local_owner
+from app.db.models import AuditLog, CodeChunk, Installation, Issue, Repository, RepositoryIndex
 from app.db.session import get_db
 from app.services.auth import CurrentUser, get_current_user
 from app.services.authorization import require_repository_access, require_role
 from app.services.latest import latest_ids
 from app.services.repository_summary import FRAMEWORKS, summarize_files
-from app.services.source_identity import source_mode
+from app.services.change_review import preview_connected, propose_review
+from app.services.installation_catalog import verified_installation
+from app.services.plan_contract import ConnectedChange
+from app.services.runtime_secrets import effective_settings
+from app.services.security_envelope import rate_limit
+from app.services.source_identity import current_index, source_mode
 from app.services.repo_indexer import RepositoryIndexer
 from app.services.repository_workspace import RepositoryAcquisitionError, RepositoryWorkspaceManager
 from app.services.audit import record_audit
@@ -158,6 +165,9 @@ def _repository_response(
         "is_sample": bool(metadata.get("sample")),
         "snapshot": bool(metadata.get("snapshot_sha256")),
         "base_sha": metadata.get("base_sha"),
+        **({"git_links": metadata["git_links"]} if metadata.get("git_links") else {}),
+        "omitted_config_count": metadata.get("omitted_config_count", 0),
+        "worktree_count": len(metadata.get("worktree_paths", [])),
         "index_stale": index_stale,
     }
 
@@ -318,6 +328,49 @@ async def acquire_and_index_repository(
         },
         "index": indexed.model_dump(mode="json"),
     }
+
+
+class CheckoutReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+    proposal: ConnectedChange
+
+
+@router.post("/{repo_id}/changes", status_code=201)
+async def connected_review(
+    repo_id: UUID, request: CheckoutReview, x_repopilot_intent: str | None = Header(default=None),
+    current_user: CurrentUser = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+    _limit: None = Depends(rate_limit("local-import", limit_attr="rate_limit_expensive_per_minute")),
+) -> dict:
+    """Import just the selected changes. This endpoint cannot push or execute anything."""
+    if not is_local_owner(current_user) or x_repopilot_intent != "review-checkout":
+        raise HTTPException(403, detail="Use the checkout helper on your local owner installation.")
+    repo = await require_repository_access(db, repository_id=repo_id, current_user=current_user, action="admin")
+    config = effective_settings()
+    installation = await db.get(Installation, repo.installation_id)
+    if config.sandbox_backend != "remote":
+        raise HTTPException(409, detail="Start the isolated sandbox service for checkout reviews.")
+    try:
+        if not installation or verified_installation(config) != installation.github_installation_id:
+            raise ValueError("Choose a repository connected through the verified GitHub App.")
+        index = await current_index(db, repo_id)
+        if not index or repo.last_indexed_sha != index.commit_sha or not await db.scalar(
+            select(AuditLog.id).where(
+                AuditLog.action == "repository.acquired", AuditLog.entity_id == str(repo_id),
+                AuditLog.metadata_json["index_id"].as_string() == str(index.id),
+                AuditLog.metadata_json["commit_sha"].as_string() == index.commit_sha,
+            ).limit(1)
+        ):
+            raise ValueError("Fetch and index this repository from GitHub before submitting checkout changes.")
+        _, preview = await asyncio.to_thread(preview_connected, index, request.proposal)
+        issue = await propose_review(
+            db, repo=repo, index=index, change=request.proposal, preview=preview,
+            actor=current_user.username, request_id=request.request_id,
+        )
+        await db.commit()
+    except ValueError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+    return {"repository_id": str(repo.id), "issue_id": str(issue.id), "patch_hash": preview["patch_hash"]}
 
 
 class ContextPreview(BaseModel):

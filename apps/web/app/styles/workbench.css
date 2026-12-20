@@ -42,8 +42,8 @@
 .source-pin code { margin-left: auto; font-size: 11.5px; }
 .plan-actions { gap: 6px; }
 .decision .plan-actions { margin-top: 6px; }
-.decision .plan-actions .btn.primary { width: 100%; }
-.decision .plan-actions .btn:not(.primary) { flex: 1 1 118px; padding-inline: 6px; font-size: 12px; }
+.decision .plan-actions > .btn.primary { width: 100%; }
+.decision .plan-actions > .btn:not(.primary) { flex: 1 1 118px; padding-inline: 6px; font-size: 12px; }
 .bullets { padding-left: 19px; color: var(--secondary); }
 .bullets li { margin: 4px 0; padding-left: 1px; overflow-wrap: anywhere; }
 .bullets ::marker { color: var(--faint); }
@@ -171,3 +171,21 @@ details[open] > summary > svg:first-child, .turn { transform: rotate(90deg); }
 .source-command svg { color: var(--quiet); }
 .edit-prompt p { flex: 1 1 240px; }
 .original-run pre { max-height: 350px; }
+
+.revision-files { display: grid; min-width: 0; gap: 7px; margin: 0; padding: 0; border: 0; }
+.revision-files legend { font-size: 12px; color: var(--secondary); padding: 0; margin-bottom: 7px; }
+.revision-files > div { border: 1px solid var(--line); border-radius: 8px; max-height: min(25dvh, 210px); overflow-y: auto; }
+.revision-files label { display: flex; align-items: center; gap: 9px; min-height: 35px; padding: 6px 10px; cursor: pointer; }
+.revision-files label + label { border-top: 1px solid var(--line); }
+.revision-files label:hover, .revision-files label:focus-within { background: var(--hover); }
+.revision-files code { font-size: 12px; overflow-wrap: anywhere; }
+.revision-files label:has(:disabled) { opacity: .6; cursor: default; }
+.revision-files > div > p { padding: 10px; color: var(--secondary); }
+
+.plan-content .check-context { min-width: 0; gap: 10px; overflow-wrap: anywhere; }
+.check-context .actions { gap: 12px; flex-wrap: wrap; }
+.check-context .text-link { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; }
+.check-context .pre-wrap { border-left: 2px solid var(--primary); color: var(--ink); padding: 3px 0 3px 14px; }
+.finding-dialog form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.finding-dialog select, .finding-dialog textarea { width: 100%; }
+.finding-dialog .actions { justify-content: flex-end; flex-wrap: wrap; }

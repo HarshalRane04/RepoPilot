@@ -274,7 +274,8 @@ export function completedRunStatistics(runs: RunSummary[]): CompletedRunStatisti
     const startedAt = new Date(run.started_at).getTime();
     const completedAt = new Date(run.completed_at).getTime();
     if (!Number.isFinite(startedAt) || !Number.isFinite(completedAt) || completedAt < startedAt) return [];
-    return [{ durationMs: completedAt - startedAt, cost: Number.isFinite(run.total_cost) && run.total_cost >= 0 ? run.total_cost : null }];
+    const known = run.cost_reported === true || (run.cost_reported === undefined && run.total_cost > 0);
+    return [{ durationMs: completedAt - startedAt, cost: known && Number.isFinite(run.total_cost) && run.total_cost >= 0 ? run.total_cost : null }];
   });
   const averageDurationMs = completed.length
     ? Math.round(completed.reduce((sum, item) => sum + item.durationMs, 0) / completed.length)

@@ -2,13 +2,15 @@
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.routes.integrations import is_local_owner
 from app.db.models import AgentRun, PatchReview, Plan, PullRequest, utc_now
 from app.db.session import get_db
+from app.services.attempt_comparison import compare_attempts
 from app.services.audit import record_audit
 from app.services.auth import CurrentUser, get_current_user
 from app.services.authorization import require_role, require_run_access
@@ -97,6 +99,23 @@ async def get_review(
         } if pr else None,
         **evidence,
     }
+
+
+@router.get("/{run_id}/review/changes-since/{earlier_run_id}")
+async def changes_since(
+    run_id: UUID, earlier_run_id: UUID, response: Response,
+    patch_hash: str = Query(pattern=r"^[a-f0-9]{64}$"), earlier_hash: str = Query(pattern=r"^[a-f0-9]{64}$"),
+    db: AsyncSession = Depends(get_db), current_user: CurrentUser = Depends(get_current_user),
+) -> dict:
+    if not is_local_owner(current_user):
+        raise HTTPException(403, detail="Use the local owner workspace to compare snapshot attempts.")
+    response.headers["Cache-Control"] = "private, no-store"
+    current = await require_run_access(db, run_id=run_id, current_user=current_user)
+    earlier = await require_run_access(db, run_id=earlier_run_id, current_user=current_user)
+    try:
+        return await compare_attempts(db, current, earlier, patch_hash=patch_hash, earlier_hash=earlier_hash)
+    except ValueError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
 
 
 @router.post("/{run_id}/checks/{validation_id}/compare", status_code=202)

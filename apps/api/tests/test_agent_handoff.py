@@ -130,3 +130,96 @@ def test_coding_connector_preserves_the_reviewed_order_and_cannot_replace_comman
     assert not _proposable({**payload, "commands_to_run": ["pytest", "arbitrary"]})
     with pytest.raises(ValidationError):
         DraftRequest(plan=uuid4(), files=[{"path": "quote.py", "content": "pass"}], additional_commands=["npm test"])
+
+
+def test_repair_lines_keep_setup_context_and_exclude_variable_assignments():
+    from app.services.handoff_failure import failure_lines
+
+    lines = ["length_error = (", "E   fixture 'version' not found", *[
+        f"FAILED tests/test_sizes.py::test_number[{n}] - AssertionError" for n in range(21)
+    ], "ERROR tests/test_sizes.py::test_extra", "FAILED tests/test_signs.py::test_sign", "Error: password=hidden"]
+    assert failure_lines(lines[0]) == []
+    selected = failure_lines("\n".join(lines))
+    assert len(selected) == 5
+    assert lines[1] in selected and lines[2] in selected and lines[-3] in selected and lines[-2] in selected
+    assert "hidden" not in str(selected) and "length_error" not in str(selected)
+
+
+def test_repair_line_edits_preserve_existing_changes_and_track_added_paths():
+    from app.services.agent_repair import Repair
+    from app.services.line_edits import LineEdit
+
+    repair = Repair({}, {"a.py": "old\n", "b.py": "1\n"}, {"a.py": "preserve\nbad\n", "new.py": "other\n"})
+    changes, added = repair.revised([LineEdit(path="a.py", start_line=2, end_line=2, replacement="fixed")])
+    assert {item.path: item.content for item in changes} == {"a.py": "preserve\nfixed\n", "new.py": "other\n"}
+    assert added == ["new.py"]
+    changes, added = repair.revised([LineEdit(path="a.py", start_line=1, end_line=2, replacement="old")])
+    assert [item.path for item in changes] == added == ["new.py"]
+    with pytest.raises(ValueError):
+        repair.revised([LineEdit(path="a.py", start_line=3, end_line=3, replacement="new")])
+    no_change = Repair({}, {"a.py": "old\n"}, {"a.py": "preserve\nbad\n"})
+    with pytest.raises(ValueError):
+        no_change.revised([LineEdit(path="a.py", start_line=1, end_line=2, replacement="old")])
+
+
+def test_repair_cannot_take_agent_selected_file_contents_or_an_unpinned_attempt():
+    selection = {"run": uuid4(), "digest": "a" * 64}
+    line = {"path": "a.py", "start_line": 1, "end_line": 1, "replacement": "pass"}
+    assert DraftRequest(plan=uuid4(), repair=selection, edits=[line]).repair.run == selection["run"]
+    for bad in ({}, {"digest": "5" * 64}, {"run": uuid4()}, {**selection, "approval": "approved"}):
+        with pytest.raises(ValidationError):
+            DraftRequest(plan=uuid4(), repair=bad, edits=[line])
+    with pytest.raises(ValidationError):
+        DraftRequest(plan=uuid4(), repair=selection, files=[{"path": "a.py", "content": "pass"}])
+
+
+@pytest.mark.parametrize("modify", ["command", "directory", "hash", "status", "artifact", "payload", "deleted", "id", "arguments", "none", "expanded"])
+def test_repair_preview_checks_the_log_identity_and_content(monkeypatch, tmp_path, modify):
+    import json
+    from types import SimpleNamespace
+
+    from app.services.agent_repair import check_excerpt
+    from app.services.artifacts import ArtifactStore
+    from app.services.security_envelope import stable_json_hash
+
+    path = tmp_path / "test-log.json"
+    run = uuid4()
+    plan = Plan(id=uuid4(), issue_id=uuid4(), version=2, plan_json={"commands_to_run": ["pytest"], "working_directory": "."})
+    # The worker stores the precise invocation, even for an approved shorthand.
+    if modify == "expanded":
+        plan.plan_json["commands_to_run"] = ["python -m pytest"]
+    command = "python -m pytest" + (" --collect-only" if modify == "arguments" else "")
+    data = {"command": command, "status": "failed", "patch_hash": "a" * 64, "sandbox_backend": "remote",
+            "stdout": "FAILED tests/test_basic.py::test_zero\nError: private password=abc\n", "stderr": "",
+            "summary": "exit_code=1", "working_directory": "."}
+    record = SimpleNamespace(id=uuid4(), run_id=run, log_uri="file", evidence_hash=stable_json_hash(data), **data)
+    artifact = SimpleNamespace(artifact_type="validation.log", run_id=run, deleted_at=None, uri="file", byte_size=100)
+    data["evidence_hash"] = record.evidence_hash
+    monkeypatch.setattr(ArtifactStore, "resolve_record", lambda self, obj: path)
+    if modify == "command":
+        plan.plan_json["commands_to_run"] = ["ruff check ."]
+    elif modify == "directory":
+        plan.plan_json["working_directory"] = "app"
+    elif modify == "hash":
+        record.patch_hash = "b" * 64
+    elif modify == "status":
+        record.status = "passed"
+    elif modify == "artifact":
+        artifact.artifact_type = "baseline.log"
+    elif modify == "deleted":
+        artifact.deleted_at = "removed"
+    elif modify == "id":
+        artifact.run_id = uuid4()
+    elif modify == "payload":
+        data["stdout"] = "FAILED altered test"
+    path.write_text(json.dumps(data))
+    if modify not in {"none", "expanded"}:
+        with pytest.raises(ValueError, match="verified"):
+            check_excerpt(plan, record, artifact)
+        return
+    payload = check_excerpt(plan, record, artifact)
+    assert "password" not in str(payload)
+    assert payload["command"] == "python -m pytest"
+    assert payload["lines"] == ["FAILED tests/test_basic.py::test_zero"]
+    assert payload["run"] == str(run) and payload["patch_hash"] == record.patch_hash
+    assert len(payload["digest"]) == 64

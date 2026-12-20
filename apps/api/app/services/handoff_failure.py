@@ -13,8 +13,8 @@ from app.services.security_envelope import redact_text, stable_json_hash
 from app.services.source_identity import source_identity
 
 _DIAGNOSTIC = re.compile(
-    r"^(?:FAILED |FAIL\s|not ok \d+|[✖×●]\s|E\s+(?:assert\b|\w*(?:Error|Exception))"
-    r"|(?:\w*(?:Error|Exception)|expected|received|actual|error TS\d+|fatal|panic|npm error)[:\s]"
+    r"^(?:FAILED |FAIL\s|ERROR (?:collecting |\S+::)|not ok \d+|[✖×●]\s|E\s+(?:assert\b|fixture [^ ]+ not found|\w*(?:Error|Exception))"
+    r"|(?:(?:[\w.]*?(?:Error|Exception|InvalidOperation))(?::|$)|(?:expected|received|actual|error TS\d+|fatal|panic|npm error)[:\s])"
     r"|.{1,130}\.\w+(?::\d+(?::\d+)?|\(\d+,\d+\))[: ]+.*(?:error|[A-Z]+\d{2,}))", re.I,
 )
 _UNSAFE = re.compile(
@@ -25,7 +25,7 @@ _UNSAFE = re.compile(
 def failure_lines(output: str) -> list[str]:
     # Test output is arbitrary text. Omit known sensitive lines entirely.
     # The operator still has to inspect the exact strings before sharing.
-    lines = []
+    lines: dict[str, None] = {}
     for raw in output[-64_000:].splitlines():
         if len(raw) > 1000:
             continue
@@ -33,11 +33,24 @@ def failure_lines(output: str) -> list[str]:
         if not line.isprintable() or _UNSAFE.search(line) or not _DIAGNOSTIC.search(line) or redact_text(line) != line:
             continue
         short = line if len(line) <= 220 else line[:219] + "…"
-        if short not in lines:
-            lines.append(short)
-            if len(lines) == 5:
-                break
-    return lines
+        lines[short] = None
+    if len(lines) <= 5:
+        return list(lines)
+    # Repetitions of one parametrized failure must not bury a separate setup error.
+    chosen: dict[str, str] = {}
+    for text in lines:
+        if re.match(r"^E\s+fixture [^ ]+ not found", text):
+            chosen.setdefault("fixture", text)
+        elif text.startswith("ERROR "):
+            chosen.setdefault("setup", text)
+        elif text.startswith("FAILED "):
+            chosen.setdefault("test", text)
+    for text in lines:
+        if len(chosen) == 5:
+            break
+        if text not in chosen.values():
+            chosen.setdefault(text.partition("[")[0] if text.startswith("FAILED ") else text, text)
+    return list(dict.fromkeys([*chosen.values(), *lines]))[:5]
 
 
 async def before_edits(db: AsyncSession, plan: Plan, index: RepositoryIndex | None) -> dict | None:

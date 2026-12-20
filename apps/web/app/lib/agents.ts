@@ -67,7 +67,7 @@ export function currentActivity(timeline: Timeline, lane?: Lane) {
     if (event.name.startsWith("MODEL:") || event.name.startsWith("TOOL_CALL:")) return true;
     if (event.name === "ORCHESTRATE_RUN") return event.status !== "succeeded";
     if (event.name === "VALIDATION_STARTED") return true;
-    if (event.transition && !["LOCAL_REVIEW", "PUBLISH_REVIEW", "WAIT_FOR_CI", "READY_FOR_REVIEW"].includes(event.name)) return false;
+    if (event.transition && !["LOCAL_REVIEW", "PUBLISH_REVIEW", "WAIT_FOR_CI", "READY_FOR_REVIEW", "INVESTIGATED"].includes(event.name)) return false;
     return !["IMPLEMENTATION_EXPLORE", "IMPLEMENT_PATCH"].includes(event.name);
   });
   return events.reverse();
@@ -89,7 +89,7 @@ export function watchRefresh(task: Task, timeline?: Timeline, now = Date.now()) 
 
 export function preferredTask(tasks: Task[], selected?: string) {
   return tasks.find(task => task.id === selected) || tasks.find(isActive) ||
-    tasks.find(task => !["cancelled", "rejected", "reviewed", "closed"].includes(task.status)) || tasks[0];
+    tasks.find(task => !["cancelled", "rejected", "reviewed", "closed", "investigated"].includes(task.status)) || tasks[0];
 }
 
 

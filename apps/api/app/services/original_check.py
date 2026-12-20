@@ -87,6 +87,42 @@ def source_result(record: SourceCheck) -> dict:
     }
 
 
+async def recorded_original(db: AsyncSession, plan: Plan, *, run_id: UUID, actor: str) -> dict:
+    """Recover only the original check that actually ran on this earlier attempt."""
+    data = plan.plan_json
+    if plan.approval_status not in {"revised", "rejected"} or not data.get("execution_blocker") or data.get("proposal"):
+        return {"available": False}
+    commands = data.get("commands_to_run") or []
+    directory = data.get("working_directory")
+    if len(commands) != 1 or commands[0] not in get_args(ReviewCommand) or not directory:
+        return {"available": False}
+    run = await db.get(AgentRun, run_id)
+    if (
+        not run or run.id != run_id or run.issue_id != plan.issue_id or run.plan_id != plan.id
+        or run.state not in {"CANCELLED", "REJECTED"}
+    ):
+        return {"available": False}
+    issue = await db.get(Issue, plan.issue_id)
+    index = await current_index(db, issue.repository_id) if issue else None
+    snapshot = index and index.metadata_json.get("snapshot_sha256")
+    if not snapshot or data.get("source") != source_identity(index):
+        return {"available": False}
+    command = normalize_command(commands[0])
+    key = check_key(plan, snapshot, directory, command)
+    row = await db.get(SourceCheck, key)
+    # A later plan can reuse the same command and scope. Never attribute that
+    # plan's comparison, or a replacement job, to this attempt.
+    if (
+        not row or row.scope_hash != key or row.run_id != run.id or row.actor != actor
+        or row.snapshot_hash != snapshot or row.status not in {"blocked", "passed", "failed"}
+    ):
+        return {"available": False}
+    return {
+        "available": True, "scope_hash": key, "command": command, "working_directory": directory,
+        "snapshot_hash": snapshot, "result": source_result(row),
+    }
+
+
 async def original_check(
     db: AsyncSession, plan: Plan, *, actor: str, confirm: str | None = None,
 ) -> tuple[dict, UUID | None]:

@@ -11,6 +11,7 @@ import { Badge, Button, Dialog, ErrorBox, Loading, Notice } from "./components/u
 
 type ModelOptions = ModelCatalogResponse & {
   config: Pick<ModelProviderConfigStatus, "provider" | "model" | "configured_api_key_providers" | "api_key_configured" | "reasoning_level" | "base_url" | "verified_at"> & { tested_at: string | null };
+  saved_key: { provider: string; revision: string } | null;
   can_use_local: boolean;
   fallback_enabled: boolean;
   embedding_source_transfer_enabled: boolean;
@@ -21,7 +22,7 @@ export default function Models() {
   if (options.error) return <ErrorBox error={options.error} retry={() => options.mutate()} />;
   if (!options.data) return <Loading />;
   const { provider, model } = options.data.config;
-  return <ProviderSettings key={provider + "/" + model} initial={options.data} />;
+  return <ProviderSettings key={[provider, model, options.data.saved_key?.provider || ""].join("/")} initial={options.data} />;
 }
 
 function ProviderSettings({ initial }: { initial: ModelOptions }) {
@@ -35,6 +36,7 @@ function ProviderSettings({ initial }: { initial: ModelOptions }) {
   const [url, setUrl] = useState(config.base_url || "");
   const [verified, setVerified] = useState<ModelProviderVerificationResponse>();
   const [confirmation, setConfirmation] = useState<"local" | "test" | null>(null);
+  const [removing, setRemoving] = useState<ModelOptions["saved_key"]>(null);
   const catalog = useAction();
   const local = useAction();
   const save = useAction();
@@ -65,6 +67,18 @@ function ProviderSettings({ initial }: { initial: ModelOptions }) {
       notify("Switched the workspace to local planning.");
     });
   }
+  async function forgetKey() {
+    if (!removing) return;
+    setRemoving(null);
+    await local.run(async () => {
+      try {
+        await request("/settings/models/forget", { method: "POST", intent: "forget-model-key", body: removing });
+      } finally {
+        await refresh(path, "/settings/readiness");
+      }
+      notify("Removed the saved key. This workspace now uses local planning.");
+    });
+  }
   const price = model?.pricing ? [formatUsdPerToken(model.pricing.prompt), formatUsdPerToken(model.pricing.completion)] : [];
   return <>
     <section>
@@ -85,16 +99,31 @@ function ProviderSettings({ initial }: { initial: ModelOptions }) {
             onClick={() => setConfirmation("local")}>Use local planner</Button>}
         </div>
         {!config.api_key_configured && <Notice tone="warning">Save an API key for this provider to enable model calls.</Notice>}
-        <ErrorBox error={local.error || verification.error} />
+        <ErrorBox error={verification.error} />
         {verified && <Notice tone={verified.ok ? "positive" : "warning"}>{verified.detail} · {duration(verified.latency_ms)}</Notice>}
       </> : <p>The local planner supports explicit replacements. You can also edit files or review an existing change without model calls.</p>}
+      {initial.saved_key ? <div className="spread">
+        <p>Saved key · {initial.saved_key.provider}{config.api_key_configured ? "" : " · Inactive"}</p>
+        {initial.can_use_local && <Button disabled={busy} onClick={() => setRemoving(initial.saved_key)}>
+          Remove saved key
+        </Button>}
+      </div> : !!config.configured_api_key_providers?.length && <p>The provider key is managed in your environment.</p>}
+      <ErrorBox error={local.error} />
+      {removing && <Dialog title={`Remove the ${removing.provider} key?`} close={() => setRemoving(null)}>
+        <p>This deletes the encrypted key from this workspace and switches everyone to the local planner.
+          Requests already sent may finish. To revoke the key, use your provider’s dashboard.</p>
+        <div className="actions end">
+          <Button onClick={() => setRemoving(null)}>Keep key</Button>
+          <Button variant="danger" onClick={forgetKey}>Remove key and use local planner</Button>
+        </div>
+      </Dialog>}
       {confirmation && <Dialog title={confirmation === "test" ? "Send one test prompt?" : "Switch to the local planner?"}
         close={() => setConfirmation(null)}>
         {confirmation === "test" ?
           <p>Test <code>{config.provider}/{config.model}</code> with a fixed request for a small JSON object.
             Provider charges may apply. No repository data is sent. The request allows up to 1,024 output tokens and runs once.</p> :
           <p>This affects the whole workspace. Local planning supports exact edits and testing.
-            The provider key stays encrypted for reuse. Wait for active runs to finish before switching.</p>}
+            Any existing key stays configured for reuse. Wait for active runs to finish before switching.</p>}
         <div className="actions end">
           <Button onClick={() => setConfirmation(null)}>Cancel</Button>
           <Button variant="primary" onClick={confirmation === "test" ? testModel : useLocal}>
@@ -173,6 +202,9 @@ function ProviderSettings({ initial }: { initial: ModelOptions }) {
           {provider.docs_url?.startsWith("https://") && <a className="text-link" href={provider.docs_url} target="_blank" rel="noreferrer">
             Provider docs <ArrowUpRight size={14} /></a>}
           <div className="full">
+            {initial.saved_key && initial.saved_key.provider !== providerId && <Notice tone="warning">
+              Saving a new key replaces your {initial.saved_key.provider} key in this workspace.
+            </Notice>}
             <p>Saving checks the selected provider’s catalog and stores write-only credentials in encrypted local storage.</p>
             <ErrorBox error={save.error} />
           </div>

@@ -1,5 +1,6 @@
 import { Activity, ArrowRight, Bookmark, CheckCheck, Circle, Filter, Inbox as InboxIcon, List, PanelsTopLeft, Plus, Search, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { SessionList, useCodingSessions } from "./components/coding-sessions";
 import type { QueueView, Task } from "../lib/api";
 import { useClock, useDebounced, useQueue, useWorkspace } from "./data";
 import { can, duration, filters, isActive, latestEvent, linkToTask, QUEUE_VIEWS, repositoryFor, repositoryLabel, repositoryName, states, taskNumber } from "./lib/workspace";
@@ -18,10 +19,10 @@ export function Inbox() { return <TaskList />; }
 export function Agents() { return <TaskList agents />; }
 
 const groups: Array<{ title: string; statuses: Task["status"][] }> = [
-  { title: "Needs you", statuses: ["blocked", "approval", "needs_plan", "ready", "needs_info", "needs_edits"] },
+  { title: "Needs you", statuses: ["blocked", "approval", "needs_plan", "ready", "needs_info", "needs_edits", "investigating"] },
   { title: "In progress", statuses: ["running", "queued", "ci"] },
   { title: "Ready for review", statuses: ["publish", "local_review", "ready_for_review"] },
-  { title: "Done", statuses: ["reviewed", "cancelled", "closed", "rejected"] },
+  { title: "Done", statuses: ["reviewed", "investigated", "cancelled", "closed", "rejected"] },
 ];
 
 // Resolve a saved filter before mounting the queue. An unavailable saved
@@ -92,6 +93,13 @@ function TaskQueue({ agents, owner, initial, saved }: {
   }, [saved, setScope, data.repositories]);
   const { data: queue, error, mutate } = useQueue(view, search, scope, offset, 40, agents);
   const active = queue?.counts.active ?? data.queue.counts.active;
+  const showSessions = agents && !query && offset === 0 && (view === "all" || view === "active");
+  const feed = useCodingSessions({ repository: scope ? [scope.id, ...(scope.alias_ids || [])] : undefined }, showSessions);
+  const cli = (showSessions && !feed.error && feed.data?.sessions.filter(s => s.status === "running").length) || 0;
+  const live = [
+    cli && `${cli} CLI ${cli === 1 ? "session" : "sessions"}`,
+    active && `${active} worker ${active === 1 ? "run" : "runs"}`,
+  ].filter(Boolean).join(" · ");
   const now = useClock(agents && active ? 1000 : 30_000);
   useEffect(() => {
     if (previous.current !== scope?.id) {
@@ -139,13 +147,15 @@ function TaskQueue({ agents, owner, initial, saved }: {
   </div>;
   return <div className={`page task-list${agents ? " wide agents" : ""}`}>
     <Title title={agents ? "Agents" : "Inbox"} actions={<>{layouts}{newTask}</>}
-      description={agents ? <span className="inline"><i className={active ? "dot info pulse" : "dot"} />
-        {active ? `${active} active · refreshing every 3s` : "No runs in progress"}{scope && ` in ${scope.name}`}</span> : undefined} />
+      description={agents ? <span className="inline"><i className={live ? "dot info pulse" : "dot"} />
+        {live ? live + " in progress" : showSessions && !feed.error ? "No active runs" : "No worker runs in progress"}
+        {scope && ` in ${scope.name}`}</span> : undefined} />
+    {showSessions && <SessionList view={view === "active" ? "active" : "agents"} feed={feed} />}
     <div className="filter-line">
       <div className="filters" role="group" aria-label="Task status">
         {controls.map(v => <button key={v} aria-pressed={v === view} onClick={() => filter({ view: v })}>
           {agents && v === "all" ? "Latest runs" : filters[v]}
-          {counts && <span>{counts[v]}</span>}
+          {counts && <span>{counts[v] + (v === "active" ? cli : 0)}</span>}
         </button>)}
       </div>
       <div className="filter-actions">
@@ -169,10 +179,13 @@ function TaskQueue({ agents, owner, initial, saved }: {
     </div>}
     <ErrorBox error={error} retry={() => mutate()} />
     {!queue && !error && <Loading />}
-    {queue && !items.length && <Empty icon={agents ? Activity : view === "attention" ? CheckCheck : InboxIcon}
-      title={!data.queue.total ? "No tasks yet" : view === "attention" ? "Nothing needs attention" : "No matching tasks"}
-      action={data.queue.total ? <Button onClick={reset}>Show all tasks</Button> : newTask}>
-      {!data.queue.total ? "Start a task from a repository or import a change to run its checks." : "Change the filter or start a new task."}
+    {queue && !items.length && !(view === "active" && cli) && <Empty icon={agents ? Activity : view === "attention" ? CheckCheck : InboxIcon}
+      title={!data.queue.total ? "No tasks yet" : view === "attention" ? "Nothing needs attention" :
+        agents && view === "active" && !query ? "No active runs" : "No matching tasks"}
+      action={data.queue.total ? agents && view === "active" && !query ?
+        <Button onClick={() => filter({ view: "all" })}>Show latest runs</Button> : <Button onClick={reset}>Show all tasks</Button> : newTask}>
+      {!data.queue.total ? "Start a task from a repository or import a change to run its checks." :
+        agents && view === "active" && !query ? "Open Latest runs to see submitted proposals and finished checks." : "Change the filter or start a new task."}
     </Empty>}
     <div ref={list} className="queue">
       {focus && !!items.length && <RunFocus items={items} now={now} stale={!!error} selected={selected}

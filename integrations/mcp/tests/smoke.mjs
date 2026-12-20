@@ -2,48 +2,8 @@
 // approval and execution below comes from the test operator, outside MCP.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
+import { api, port, until } from "./stack.mjs";
 import { connect } from "./client.mjs";
-
-const port = process.argv[2]?.split(":").at(-1);
-assert.ok(/^[1-9]\d{0,4}$/.test(port) && Number(port) < 65536, "Give the local API port.");
-const base = "http://127.0.0.1:" + port;
-
-async function api(path, method = "GET", body, code = 200, intent, retry = true) {
-  const response = await fetch(base + path, {
-    method, headers: { "Content-Type": "application/json", ...(intent ? { "X-RepoPilot-Intent": intent } : {}) }, redirect: "error",
-    body: JSON.stringify(body), signal: AbortSignal.timeout(18_000),
-  });
-  // A loopback installation may have just run the workspace smoke suite.
-  // Only replay an idempotent check explicitly refused by the rate limiter.
-  const wait = Number(response.headers.get("retry-after"));
-  if (retry && method === "POST" && response.status === 429 && Number.isInteger(wait) && wait > 0 && wait <= 60
-      && (path.endsWith("/compare") || path.startsWith("/local/original/"))) {
-    await response.body?.cancel();
-    console.log("Comparison quota reached. Retrying once in " + wait + "s.");
-    await delay(wait * 1000);
-    return api(path, method, body, code, intent, false);
-  }
-  assert.equal(response.status, code, method + " " + path);
-  return response.json();
-}
-
-async function until(fetch, done) {
-  const deadline = Date.now() + 60_000;
-  do {
-    const value = await fetch();
-    if (done(value)) return value;
-    if (["blocked", "interrupted", "cancelled", "rejected"].includes(value?.status))
-      assert.fail("Worker stopped. Inspect the local run in RepoPilot.");
-    await delay(300);
-  } while (Date.now() < deadline);
-  assert.fail("Worker did not produce the expected local evidence.");
-}
-
-const { user, runtime } = await api("/workspace");
-assert.ok(user.mode === "local-dev-header-auth" && user.role === "owner" && runtime.environment === "local"
-  && runtime.provider === "mock" && runtime.sandbox === "remote" && !runtime.local_blocker && !runtime.github_writes
-  && runtime.queue_enabled, "Use an isolated local stack with mock models and writes disabled.");
 
 const original = "def tail(rows, count):\n    return rows[-count:]\n";
 const tests = "from window import tail\n\ndef test_tail():\n    assert tail([1, 2], 1) == [2]\n";
@@ -153,23 +113,134 @@ await api(local, "POST", { scope_hash: check.scope_hash }, 202);
 await until(async () => (await api(local)).result, current => current?.status === "failed");
 const excerpt = await api(endpoint, "POST", { plan: nextPlan }, 200, "preview-failure");
 assert.match(excerpt.lines.join(" "), /test_zero/);
+const probe = { plan: nextPlan, digest: excerpt.digest };
+assert.deepEqual(await api(endpoint, "POST", probe, 200, "verify-failure"),
+  { task: second.issue.id, plan: nextPlan, verified: true });
+await api(endpoint, "POST", { ...probe, digest: "0".repeat(64) }, 409, "verify-failure");
 await api(endpoint, "POST", { digest: "0".repeat(64) }, 409, "read-failure");
 const selected = ["--task", second.issue.id, "--port", port];
 const basic = await connect(selected);
-const scoped = await connect([...selected, "--failure-for", excerpt.digest, "--propose-for", nextPlan]);
+const sessionsPath = "/integrations/tasks/" + second.issue.id + "/sessions";
+const start = { client: "codex", plan: nextPlan, proposing: true };
+await api(sessionsPath, "POST", start, 400);
+await api(sessionsPath, "POST", { ...start, plan }, 409, "start-coding-session");
+const receipt = await api(sessionsPath, "POST", start, 201, "start-coding-session");
+const other = await api(sessionsPath, "POST", { ...start, client: "claude" }, 201, "start-coding-session");
+const progress = sessionsPath + "/" + receipt.session;
+await api(progress, "POST", { event: "proposed" }, 422, "report-coding-progress");
+await api(progress, "POST", { event: "heartbeat" }, 200, "report-coding-progress");
+await api(progress.replace(second.issue.id, task), "POST", { event: "failed" }, 404, "report-coding-progress");
+const flags = [...selected, "--brief", "--read-files-for", nextPlan, "--failure-for", excerpt.digest, "--propose-for", nextPlan];
+const scoped = await connect([...flags, "--session", receipt.session]);
 try {
   const current = (await basic.call("check_results")).structuredContent;
   assert.equal(current.original_check.status, "failed");
   assert.deepEqual(current.checks, []);
   assert.doesNotMatch(JSON.stringify(current), /test_zero|assert|stdout/);
   assert.deepEqual((await scoped.call("read_failure")).structuredContent.lines, excerpt.lines);
-  const proposal = await scoped.call("propose_edits", {
-    files: [{ path: "window.py", content: original.replace("rows[-count:]", "rows[-count:] if count else []") }],
-  });
+  assert.equal((await scoped.call("task_status")).structuredContent.may_propose, true);
+  assert.equal((await scoped.call("check_results")).structuredContent.original_check.status, "failed");
+  assert.equal((await scoped.call("read_lines", { path: "window.py" })).structuredContent.exists, true);
+  const patch = { edits: [{ path: "window.py", start_line: 2, end_line: 2,
+    replacement: "    # preserve this edit during repair\n    return []" }] };
+  const proposal = await scoped.call("propose_lines", patch);
   assert.equal(proposal.structuredContent?.approval, "waiting");
+  const confirmed = await api(progress, "POST", { event: "finished" }, 200, "report-coding-progress");
+  assert.deepEqual(confirmed.calls, { task_status: 1, check_results: 1, read_failure: 1, read_lines: 1, propose_lines: 1 });
+  assert.equal(confirmed.proposal, proposal.structuredContent.plan);
+  assert.equal(confirmed.status, "proposed");
+  assert.equal(confirmed.proposal_version, 2);
+  assert.equal((await api("/workspace/tasks/" + second.issue.id)).issue.plan.plan.coding_client, "codex");
+  await api(progress, "POST", { event: "heartbeat" }, 409, "report-coding-progress");
+  // A second client cannot claim the first client's revision even if it sends identical edits.
+  await api("/integrations/tasks/" + second.issue.id + "/draft", "POST",
+    { plan: nextPlan, session: other.session, ...patch }, 409, "propose-for-plan");
+  const lost = await api(sessionsPath + "/" + other.session, "POST", { event: "finished" }, 200, "report-coding-progress");
+  assert.equal(lost.status, "no_proposal");
+  const activity = await api("/integrations/sessions?task=" + second.issue.id);
+  assert.equal(activity.sessions.length, 2);
+  assert.doesNotMatch(JSON.stringify(activity), /window\.py|assert|stdout|test_zero|rows|title|description/);
+  console.log("Confirmed the actual CLI submission and refused duplicate attribution for a concurrent client.");
   assert.equal((await scoped.call("read_failure")).isError, true);
   assert.equal((await basic.call("check_results")).structuredContent.validation, "not_run");
   console.log("Original failure passed through MCP. Exact lines opted in. Access stopped at revision.");
+
+  // An incomplete first proposal fixes zero but breaks nonempty windows. Run it
+  // as the operator. No approval, execute or completion call goes through MCP.
+  const taskPath = "/integrations/tasks/" + second.issue.id;
+  const proposed = await api(taskPath);
+  await api("/plans/" + proposed.plan + "/approve", "POST", undefined, 202);
+  await api("/runs/" + proposed.run + "/execute", "POST", undefined, 202);
+  const blocked = await until(async () => ({ candidate: await api(taskPath) }), s => s.candidate.can_repair);
+  assert.equal(blocked.candidate.can_propose, false);
+  assert.equal(blocked.candidate.run_state, "FAILED");
+  await api(taskPath + "/draft", "POST", { plan: proposed.plan, ...patch }, 409, "propose-for-plan");
+  const failure = await api(endpoint, "POST", { plan: proposed.plan, run: proposed.run }, 200, "preview-repair");
+  assert.match(failure.lines.join(" "), /test_tail/);
+  assert.equal(failure.patch_hash, proposal.structuredContent.patch_hash);
+  const validate = { plan: proposed.plan, run: proposed.run, digest: failure.digest };
+  assert.deepEqual(await api(endpoint, "POST", validate, 200, "verify-repair"),
+    { task: second.issue.id, plan: proposed.plan, verified: true });
+  await api(endpoint, "POST", { ...validate, digest: excerpt.digest }, 409, "verify-repair");
+  const correction = { edits: [{ path: "window.py", start_line: 3, end_line: 3,
+    replacement: "    return rows[-count:] if count else []" }] };
+  const repair = { digest: failure.digest, run: proposed.run };
+  await api(taskPath + "/draft", "POST", { ...correction, plan: proposed.plan, repair }, 400, "propose-for-plan");
+  for (const stale of [{ ...repair, digest: excerpt.digest }, { ...repair, run: randomUUID() }]) {
+    await api(taskPath + "/file", "POST", { plan: proposed.plan, path: "window.py", repair: stale }, 409, "read-repair-file");
+    await api(taskPath + "/draft", "POST", { ...correction, plan: proposed.plan, repair: stale }, 409, "propose-repair");
+  }
+  const fix = await connect([...selected, "--brief", "--read-files-for", proposed.plan,
+    "--failure-for", failure.digest, "--repair-run", proposed.run, "--propose-for", proposed.plan]);
+  try {
+    const allowed = (await fix.call("task_status")).structuredContent;
+    assert.ok(allowed.may_read_failed_copy && allowed.may_propose && !allowed.may_read_original);
+    assert.deepEqual((await fix.call("read_failure")).structuredContent.lines, failure.lines);
+    assert.match((await fix.call("read_lines", { path: "window.py" })).structuredContent.lines, /3\|    return \[\]/);
+    const result = (await fix.call("propose_lines", correction)).structuredContent;
+    assert.equal(result?.approval, "waiting");
+    assert.equal(result.version, 3);
+    const corrected = await api(taskPath);
+    assert.deepEqual(corrected.commands, proposed.commands);
+    assert.deepEqual(corrected.paths, proposed.paths);
+    assert.equal(corrected.can_repair, false);
+    assert.ok((await fix.call("read_failure")).isError);
+    assert.ok((await fix.call("read_lines", { path: "window.py" })).isError);
+    assert.ok((await fix.call("propose_lines", correction)).isError);
+    const runPath = "/runs/" + corrected.run;
+    await api(runPath + "/execute", "POST", undefined, 409);
+    const pending = await api(runPath + "/review");
+    assert.match(pending.patch.diff, /preserve this edit during repair/);
+    assert.equal(pending.patch.patch_hash, result.patch_hash);
+    const history = (await api("/workspace/tasks/" + second.issue.id)).history;
+    assert.equal(history[1].captured_hash, failure.patch_hash);
+    assert.equal(history[1].coding_client, "codex");
+    assert.equal(history[1].revised, true);
+    const deltaPath = runPath + "/review/changes-since/" + proposed.run +
+      "?patch_hash=" + result.patch_hash + "&earlier_hash=" + failure.patch_hash;
+    const delta = await api(deltaPath);
+    assert.equal(delta.earlier_validation, "failed");
+    assert.equal(delta.same_checks, true);
+    assert.deepEqual(delta.changed_files, [{ path: "window.py", change_type: "modify", additions: 1, deletions: 1 }]);
+    assert.match(delta.diff, /-    return \[\]\n\+    return rows/);
+    assert.doesNotMatch(delta.diff, /\+.*preserve this edit|test_zero|stdout/);
+    await api(deltaPath.replace(result.patch_hash, "0".repeat(64)), "GET", undefined, 409);
+    await api(deltaPath.replace(failure.patch_hash, "0".repeat(64)), "GET", undefined, 409);
+    await api(deltaPath.replace(proposed.run, corrected.run), "GET", undefined, 409);
+    await api(deltaPath.replace(proposed.run, submission.run.id), "GET", undefined, 409);
+    await api("/plans/" + corrected.plan + "/approve", "POST", undefined, 202);
+    await api(runPath + "/execute", "POST", undefined, 202);
+    await until(() => api(taskPath), value => value.status === "local_review");
+    const tested = await api(runPath + "/review");
+    assert.ok(tested.patch.verified && tested.patch.patch_hash === result.patch_hash);
+    assert.equal(tested.validation.status, "passed");
+    assert.equal(tested.scan.status, "passed");
+    assert.deepEqual(await api(deltaPath), delta);
+    assert.equal((await api("/runs/" + proposed.run + "/review")).state, "FAILED");
+    console.log("Repair passed. Exact failed copy, verified excerpt, preserved edits, new operator approval and fresh checks.");
+  } finally {
+    await fix.close();
+  }
 } finally {
   await Promise.all([basic.close(), scoped.close()]);
 }

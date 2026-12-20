@@ -57,6 +57,11 @@ MODEL_RUNTIME_SECRET_FIELDS = {
 }
 
 REPORT_CREDENTIALS = {
+    "REPOPILOT_LINEAR_READER": "linear_reader",
+    "REPOPILOT_SLACK_READER": "slack_reader",
+    "REPOPILOT_GITLAB_READER": "gitlab_reader",
+    "REPOPILOT_JIRA_READER": "jira_reader",
+    "REPOPILOT_SENTRY_READER": "sentry_reader",
     "REPOPILOT_LINEAR_API_KEY": "linear_api_key",
     "REPOPILOT_SLACK_BOT_TOKEN": "slack_bot_token",
 }
@@ -136,6 +141,27 @@ class RuntimeSecretStore:
                 current.pop(key, None)
             current.update(clean_values)
             self._write_values(current, cleared=cleared)
+
+    def saved_model_key(self) -> dict[str, str] | None:
+        """Expose only the provider and store revision, never key material or an environment key."""
+        with self._cache_lock:
+            stored = self.load_values()
+            if not _configured_runtime_value(stored.get("MODEL_API_KEY")):
+                return None
+            provider = next(iter(_configured_model_api_keys(self.config, stored)), None)
+            revision = self._read_store().get("updated_at")
+            if not provider or not isinstance(revision, str) or not revision:
+                return None
+            return {"provider": provider, "revision": revision}
+
+    def forget_model_key(self, provider: str, revision: str) -> bool:
+        with self._cache_lock:
+            if self.saved_model_key() != {"provider": provider, "revision": revision}:
+                return False
+            # Leave tombstones so a different key from the environment cannot silently replace it.
+            self.save_values({"MODEL_PROVIDER": "mock", "MODEL_NAME": "mock-planner"},
+                             clear=set(MODEL_RUNTIME_SECRET_FIELDS))
+            return True
 
     def delete_values(self, keys: set[str]) -> None:
         valid_keys = {key for key in keys if key in RUNTIME_SECRET_FIELDS}

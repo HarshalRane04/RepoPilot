@@ -6,6 +6,7 @@ import json
 from uuid import uuid4
 from urllib.parse import parse_qs, urlparse
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
@@ -919,4 +920,57 @@ def test_a_slow_probe_cannot_verify_a_new_configuration(monkeypatch, tmp_path):
     )
     assert result.status_code == 409 and "replacement-test" not in result.text
     assert not store.load_values().get("MODEL_COMPLETION_TESTED_AT")
+    rate_limiter.clear()
+
+
+@pytest.mark.parametrize("use_local", [True, False])
+def test_forget_key_only_clears_confirmed_saved_revision(monkeypatch, tmp_path, use_local):
+    isolate_runtime_secret_store(monkeypatch, tmp_path)
+    enable_dev_header_auth(monkeypatch)
+    monkeypatch.setattr(settings, "model_api_key", "environment-only-test")
+    monkeypatch.setattr(settings, "model_api_key_provider", "openai")
+    monkeypatch.setattr(settings, "embedding_source_transfer_enabled", False)
+    rate_limiter.clear()
+    client = TestClient(app)
+    store = runtime_secret_store()
+    path = "/settings/models/forget"
+    headers = authenticated({"X-RepoPilot-Intent": "forget-model-key"})
+
+    def options():
+        response = client.get("/settings/models/options", headers=authenticated())
+        assert response.status_code == 200
+        for marker in ("first-test", "second-test", "environment-only-test", "unrelated-test"):
+            assert marker not in response.text
+        return response.json()
+
+    assert options()["saved_key"] is None
+    assert client.post(path, headers=headers, json={"provider": "openai", "revision": "fake"}).status_code == 409
+    store.save_values({"MODEL_PROVIDER": "openai", "MODEL_API_KEY": "first-test", "MODEL_NAME": "test-model",
+                       "MODEL_API_KEY_PROVIDER": "openai", "GITHUB_CLIENT_SECRET": "unrelated-test",
+                       "MODEL_PROVIDER_VERIFIED_AT": "2026-04-01", "MODEL_REASONING_LEVEL": "low"})
+    if use_local:
+        local = authenticated({"X-RepoPilot-Intent": "use-local-planner"})
+        assert client.post("/settings/models/local", headers=local).status_code == 200
+    first = options()["saved_key"]
+    assert first["provider"] == "openai" and set(first) == {"provider", "revision"}
+    assert client.post(path, headers=authenticated(), json=first).status_code == 400
+    assert client.post(path, headers={**headers, "X-RepoPilot-Role": "viewer"}, json=first).status_code == 403
+    assert client.post(path, headers=headers, json=dict(first, provider="anthropic")).status_code == 409
+    assert store.load_values()["MODEL_API_KEY"] == "first-test"
+    store.save_values({"MODEL_API_KEY": "second-test"})
+    assert client.post(path, headers=headers, json=first).status_code == 409
+    second = options()["saved_key"]
+    monkeypatch.setattr(settings, "embedding_source_transfer_enabled", True)
+    assert client.post(path, headers=headers, json=second).status_code == 409
+    assert store.load_values()["MODEL_API_KEY"] == "second-test"
+    monkeypatch.setattr(settings, "embedding_source_transfer_enabled", False)
+    assert client.post(path, headers=headers, json=second).json() == {"provider": "mock"}
+    assert client.post(path, headers=headers, json=second).status_code == 409
+    values = store.load_values()
+    assert values["GITHUB_CLIENT_SECRET"] == "unrelated-test"
+    assert not any(values[key] for key in ("MODEL_API_KEY", "MODEL_API_KEY_PROVIDER", "MODEL_PROVIDER_VERIFIED_AT",
+                                           "MODEL_REASONING_LEVEL", "MODEL_BASE_URL"))
+    result = options()
+    assert result["saved_key"] is None
+    assert result["config"]["configured_api_key_providers"] == [] and result["config"]["provider"] == "mock"
     rate_limiter.clear()

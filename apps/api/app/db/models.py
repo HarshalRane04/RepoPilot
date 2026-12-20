@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -122,6 +122,27 @@ class Plan(Base):
     approved_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+
+
+class CodingSession(Base, TimestampMixin):
+    __tablename__ = "coding_sessions"
+    __table_args__ = (
+        Index("ix_coding_sessions_recent", "updated_at"),
+        Index("ix_coding_sessions_task", "issue_id", "updated_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid_pk)
+    issue_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("issues.id", ondelete="CASCADE"))
+    plan_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("plans.id", ondelete="CASCADE"))
+    version: Mapped[int | None] = mapped_column(Integer)
+    client: Mapped[str] = mapped_column(String(16))
+    proposing: Mapped[bool]
+    status: Mapped[str] = mapped_column(String(16), default="running")
+    calls: Mapped[dict[str, int]] = mapped_column(JSONB, default=dict)
+    last_tool: Mapped[str | None] = mapped_column(String(32))
+    proposal_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("plans.id", ondelete="SET NULL"))
+    proposal_version: Mapped[int | None] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class AgentRun(Base):

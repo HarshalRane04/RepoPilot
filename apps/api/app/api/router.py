@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 
-from app.api.routes import activity, agent_handoff, artifacts, auth, evals, health, installations, integrations, issues, local, metrics, plans, prompts, prs, repos, review, runs, saved_pulls, security, settings, tools, webhooks, workspace
+from app.api.routes import activity, agent_handoff, artifacts, auth, coding_sessions, evals, health, installations, integrations, issues, local, metrics, plans, prompts, prs, repos, review, runs, saved_pulls, security, settings, tools, webhooks, workspace
 from app.services.auth import get_current_user
 
 api_router = APIRouter()
@@ -11,6 +11,7 @@ api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
 
 protected_router.include_router(workspace.router, prefix="/workspace", tags=["workspace"])
+protected_router.include_router(coding_sessions.router, prefix="/integrations", tags=["agent handoff"])
 protected_router.include_router(agent_handoff.router, prefix="/integrations/tasks", tags=["agent handoff"])
 protected_router.include_router(integrations.router, prefix="/integrations", tags=["integrations"])
 protected_router.include_router(activity.router, prefix="/activity", tags=["activity"])

@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { IssueResponse, Patch, RepositoryResponse, Review, RunEvent, Task, Timeline } from "../../lib/api.ts";
 import { ApiError, problem, request } from "../../lib/http.ts";
-import { eventLabel, eventStatus, groupEvents } from "./activity.ts";
-import { clearOpenedPull, deriveTitle, draftKey, emptyDraft, loadDraft, saveDraft } from "./drafts.ts";
+import { eventLabel, eventStatus, groupEvents, reportedCost, tokenCounts } from "./activity.ts";
+import { clearOpenedPull, copyRequest, deriveTitle, draftKey, emptyDraft, loadDraft, saveDraft } from "./drafts.ts";
 import { reportCandidate, reportSource, mergeReport } from "./reports.ts";
 import { parseProject, readSelection, supportedPath } from "./import.ts";
 import { statusUpdate } from "./status-update.ts";
@@ -154,6 +154,9 @@ test("agent diagram relies on the recorded sequence and does not turn an unobser
   const active = task({ status: "running", approval_status: "approved", stages });
   assert.deepEqual(stageStates(active), ["complete", "complete", "complete", "active", "unknown"]);
   assert.equal(stageStates({ ...active, status: "cancelled" })[3], "stopped");
+  assert.deepEqual(stageStates({ ...active, status: "cancelled", approval_status: "revised",
+    stages: [...stages, "VALIDATION_COMPLETE", "RUN_SECURITY_CHECKS", "LOCAL_REVIEW"] }, "2026-12-20T10:00:00Z"),
+    ["complete", "complete", "complete", "complete", "superseded"]);
   assert.equal(stageStates({ ...active, status: "blocked" })[3], "failed");
   assert.equal(stageStates({ ...active, status: "local_review" })[3], "observed");
   assert.deepEqual(stageStates({ ...active, status: "local_review", stages: [...stages, "VALIDATION_COMPLETE", "RUN_SECURITY_CHECKS", "LOCAL_REVIEW"] }),
@@ -484,4 +487,87 @@ test("task filter labels distinguish checkouts, and saved pull requests use inde
   assert.equal(hasTaskFilter(currentRoute("#pull-requests?saved=123&section=changes")), false);
   assert.equal(hasTaskFilter(currentRoute("#pull-requests")), true);
   assert.equal(hasTaskFilter(currentRoute("#agent-runs?saved=123")), true);
+});
+
+
+test("ticket previews strip tracking and accept modern GitLab work item URLs", () => {
+  const issue = "https://gitlab.com/org/sub/kit/-/issues/78";
+  const item = issue.replace("issues", "work_items");
+  assert.equal(reportCandidate(item + "?secret=hide#comment"), item);
+  assert.equal(reportSource(issue)?.label, "org/sub/kit#78");
+  assert.equal(reportSource("https://sky.sentry.io/issues/222/")?.provider, "sentry");
+  assert.equal(reportCandidate("https://sky.atlassian.net/browse/DEV-4?skip=data"), "https://sky.atlassian.net/browse/DEV-4");
+  assert.equal(reportCandidate("https://gitlab.com.other.net/org/kit/-/work_items/7"), "");
+});
+
+
+test("working copy exports identify only selected files and preserve ordinary token code", () => {
+  const content = 'def bump(version, token="rc"):\n    if token == "":\n        token = str(token)\n    prerelease_token = str(prerelease_token)\n';
+  const project = { name: "build", base_sha: "3".repeat(40), files: [{ path: "build.py", content }], worktree_paths: ["build.py"] };
+  assert.deepEqual(parseProject(JSON.stringify(project)), project);
+  for (const invalid of [{ base_sha: undefined }, { proposal: {} }, { worktree_paths: [] },
+    { worktree_paths: ["other.py"] }, { worktree_paths: ["build.py", "build.py"] }]) {
+    assert.throws(() => parseProject(JSON.stringify({ ...project, ...invalid })), /Working-copy/);
+  }
+  for (const suffix of ['token = "build"', 'def f(token="my-key"):', 'def f(password="secret", token="rc"):',
+      'if token == "a-secret":', 'token = str(other_token)', 'token = str(token) + "extra"', "glpat-" + "test".repeat(6),
+      "sntryu_" + "test".repeat(10), "lin_api_" + "test".repeat(10), "ATATT" + "test".repeat(9)]) {
+    const files = [{ path: "build.py", content: content + suffix }];
+    assert.throws(() => parseProject(JSON.stringify({ ...project, files })), /credentials/);
+  }
+});
+
+
+test("activity distinguishes reported zero from unknown prices and preserves historical counts", () => {
+  const live = { mode: "live", cost: 0, tokens: 55 } as Timeline["models"][number];
+  assert.equal(reportedCost([]), "no_calls");
+  assert.equal(reportedCost([{ ...live, mode: "mock" }]), "no_calls");
+  assert.equal(reportedCost([live]), "unknown");
+  assert.equal(reportedCost([{ ...live, cost_reported: true }]), "complete");
+  assert.equal(reportedCost([{ ...live, cost: 0.22 }]), "complete");
+  assert.equal(reportedCost([{ ...live, cost: 0.22 }, live]), "partial");
+  assert.equal(tokenCounts(live), "55 tokens");
+  assert.equal(tokenCounts({ ...live, input_tokens: 50, output_tokens: 5 }), "50 in · 5 out");
+  assert.equal(tokenCounts({ ...live, input_tokens: 0, output_tokens: 0 }), "55 tokens");
+});
+
+
+test("copying a task to a fresh snapshot makes an independent draft and preserves existing work", () => withStorage(() => {
+  const key = draftKey("local", "next");
+  const request = { title: "Check fractions", body_text: "Fix negative numbers", reference_url: "https://github.com/python-semver/python-semver/issues/531" };
+  assert.equal(copyRequest(key, request).ok, true);
+  const saved = loadDraft(key);
+  assert.deepEqual({ ...saved, requestId: "" }, { title: request.title, prompt: request.body_text, referenceUrl: request.reference_url, requestId: "" });
+  assert.equal(copyRequest(key, { ...request, title: "Don't replace me" }).ok, false);
+  assert.deepEqual(loadDraft(key), saved);
+  const other = draftKey("local", "other");
+  assert.equal(copyRequest(other, { ...request, body_text: request.reference_url }).ok, false);
+  assert.equal(copyRequest(other, { ...request, reference_url: "https://invalid.example/path" }).ok, true);
+  assert.notEqual(loadDraft(other).requestId, saved.requestId);
+  assert.equal(loadDraft(other).referenceUrl, undefined);
+}));
+
+test("Git helper metadata survives JSON selection only with unchanged matching files", () => {
+  const base = {
+    name: "example", base_sha: "b".repeat(40), omitted_config_count: 4,
+    files: [{ path: "tests/link.py", content: "assert True" }, { path: "src/helper.py", content: "assert True" }],
+    git_links: { "tests/link.py": "src/helper.py" },
+  };
+  assert.deepEqual(parseProject(JSON.stringify(base)), base);
+  for (const override of [
+    { base_sha: undefined }, { git_links: [] }, { git_links: null },
+    { git_links: { "tests/link.py": "tests/link.py" } }, { git_links: { "tests/link.py": "missing.py" } },
+    { git_links: { ...base.git_links, "src/helper.py": "tests/link.py" } },
+    { worktree_paths: ["tests/link.py"] }, { worktree_paths: ["src/helper.py"] },
+    { files: [base.files[0], { ...base.files[1], content: "changed" }] },
+    { proposal: { title: "Edit helper", command: "pytest", files: [{ path: "src/helper.py", content: "changed" }] } },
+    { omitted_config_count: -1 }, { omitted_config_count: 0.1 },
+  ]) assert.throws(() => parseProject(JSON.stringify({ ...base, ...override })));
+});
+
+test("recording a finding credits neither patch approval nor automated checks", () => {
+  const waiting = task({ status: "investigating", approval_status: "waiting" });
+  assert.deepEqual(stageStates(waiting), ["waiting", "unknown", "unknown", "unknown", "unknown"]);
+  const done = task({ status: "investigated", approval_status: "investigated", state: "INVESTIGATED" });
+  assert.deepEqual(stageStates(done), ["complete", "unknown", "unknown", "unknown", "unknown"]);
 });

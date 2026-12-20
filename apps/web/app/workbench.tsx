@@ -6,9 +6,12 @@ import {
 import type { PullRequestSummary, Review, TaskDetail, Timeline } from "../lib/api";
 import { post } from "../lib/http";
 import { useAction, useClock, useResource, useWorkspace } from "./data";
+import { clients } from "./lib/handoff";
+import { CodingSessions } from "./components/coding-sessions";
 import { ReportLink } from "./components/report-link";
-import { can, duration, failureReason, formatDate, go, isActive, latestEvent, linkToTask, eventName, repositoryName, safeGitHubLink, states, taskNumber, TASK_TABS, type TaskTab } from "./lib/workspace";
+import { can, duration, failureReason, formatDate, go, isActive, latestEvent, linkToTask, repositoryName, safeGitHubLink, states, taskNumber, TASK_TABS, type TaskTab } from "./lib/workspace";
 import { checkCount } from "./lib/review";
+import { attemptLabel, superseded } from "./lib/attempts";
 import { workerTime } from "./lib/stages";
 import { Badge, Button, Empty, ErrorBox, Loading, Notice, Status } from "./components/ui";
 import { Stages } from "./components/stages";
@@ -18,6 +21,7 @@ import { DeskContext, useDesk, type Desk } from "./work/desk";
 import { Plan, PlanActions } from "./work/plan";
 import { Changes } from "./work/changes";
 import { Checks } from "./work/checks";
+import { InvestigationEvidence } from "./work/check-finding";
 import { ActivityLog, Trace } from "./work/activity";
 
 const AgentHandoff = dynamic(() => import("./agent-handoff"));
@@ -57,8 +61,9 @@ function TaskPanel({ detail, path, error, prId, attempt }: {
   const timelinePath = runId ? `/workspace/runs/${runId}` : null;
   const reviewPath = runId ? `/runs/${runId}/review` : null;
   const needsEvents = tab === "activity" || live || task.status === "blocked";
-  const needsReview = tab === "changes" || tab === "checks" || !!task.pr_id || task.status === "publish" ||
-    !!issue.plan?.plan.proposal;
+  const investigation = ["investigating", "investigated"].includes(task.status);
+  const needsReview = !investigation && (tab === "changes" || tab === "checks" || !!task.pr_id || task.status === "publish" ||
+    !!issue.plan?.plan.proposal);
   const events = useTimeline(task, needsEvents);
   const review = useResource<Review>(needsReview ? reviewPath : null, {
     refreshInterval: result => result?.checks.some(c =>
@@ -107,7 +112,7 @@ function TaskPanel({ detail, path, error, prId, attempt }: {
   return <DeskContext.Provider value={value}>
     <div className="page workbench wide">
       <TaskHeader />
-      {historical && <Notice tone="warning" action={<a href={linkToTask(task, "activity")} className="btn">Latest attempt</a>}>
+      {historical && <Notice tone="warning" action={<a href={linkToTask(task, tab)} className="btn">Latest attempt</a>}>
         Earlier attempt. This view shows its own plan and evidence alongside the current task description.
       </Notice>}
       <ErrorBox error={error || action.error} retry={() => { action.clear(); void reload(); }} />
@@ -122,6 +127,7 @@ function TaskPanel({ detail, path, error, prId, attempt }: {
           !runId ? <Empty title="No activity yet" /> : !events.error && <Loading />)}
         {tab === "trace" && (runId ? <Trace runId={runId} /> : <Empty title="No trace yet" />)}
         {["changes", "checks"].includes(tab) && (
+          investigation ? <InvestigationEvidence /> :
           !runId ? <Empty title="Create a plan to start a run" /> :
           !review.data ? !review.error && <Loading>Loading evidence…</Loading> :
           validPr && (tab === "changes" ? <Changes key={review.data.patch?.patch_hash} review={review.data} />
@@ -133,7 +139,8 @@ function TaskPanel({ detail, path, error, prId, attempt }: {
 }
 
 function TaskHeader() {
-  const { issue, task, history, runId, review, link, historical } = useDesk();
+  const { issue, task, history, runId, review, link, historical, tab, reload } = useDesk();
+  const client = issue.plan?.plan.coding_client;
   const [connect, setConnect] = useState(false);
   const { data } = useWorkspace();
   const local = data.runtime.environment === "local" && data.user.role === "owner" && !data.user.github_user_id;
@@ -144,23 +151,35 @@ function TaskHeader() {
       <ChevronRight size={13} /><code>{taskNumber(task.number)}</code>
       <ReportLink url={issue.reference_url} />
       {task.version && <Badge>Plan v{task.version}</Badge>}
-      {issue.plan?.plan.submitted_via === "mcp" && <Badge><Plug size={12} />Submitted via MCP</Badge>}
+      {issue.plan?.plan.submitted_via === "mcp" && <Badge><Plug size={12} />{client ? clients[client] + " via MCP" : "Submitted via MCP"}</Badge>}
+      {issue.plan?.plan.agent_repair && <a className="text-link small" href={`#runs/${issue.plan.plan.agent_repair.run}?tab=checks`}>
+        Repair of {issue.plan.plan.agent_repair.run.slice(0, 8)}</a>}
       {task.pr_number && (task.local ? <Badge>Local L-{task.pr_number}</Badge> : gh ?
         <a className="text-link" href={gh} target="_blank" rel="noreferrer">PR #{task.pr_number}<ArrowUpRight size={13} /></a> : <Badge>PR #{task.pr_number}</Badge>)}
       <div className="flex-spacer" />
       {local && !historical && <Button className="agent-link" title="Connect a coding tool" aria-label="Connect a coding tool"
         icon={Plug} variant="ghost" onClick={() => setConnect(true)}><span>Connect agent</span></Button>}
       {history.length > 1 && <label className="repo-picker history"><History size={14} /><span>Attempts</span> ({history.length})
-        <select aria-label="View run attempt" value={runId || ""} onChange={e => go(`runs/${e.target.value}?tab=activity`)}>
+        <select aria-label="View run attempt" value={runId || ""} onChange={e => go(
+          e.target.value === history[0].id ? linkToTask(task, tab) : `runs/${e.target.value}?tab=${tab}`)}>
           {history.map((run, index) => <option key={run.id} value={run.id}>
-            {index === 0 ? "Latest · " : ""}{run.id.slice(0, 8)} · {eventName(run.state)} · {formatDate(run.started_at)}
+            {index === 0 ? "Latest · " : ""}{attemptLabel(run)} · {formatDate(run.started_at)}
           </option>)}
         </select>
       </label>}
     </div>
     {connect && <AgentHandoff task={task} close={() => setConnect(false)} />}
-    <div className="work-title"><h1>{task.title}</h1><Status status={task.status} /></div>
-    <Stages task={task} link={link} approvedAt={issue.plan?.approved_at} />
+    <div className="work-title"><h1>{task.title}</h1>
+      {historical && superseded(history.find(attempt => attempt.id === runId))
+        ? <Badge>Superseded</Badge> : <Status status={task.status} />}
+    </div>
+    {!["investigating", "investigated"].includes(task.status) &&
+      <Stages task={task} link={link} approvedAt={issue.plan?.approved_at} />}
+    {local && !historical && !connect && <CodingSessions view={tab === "activity" ? "history" : "task"}
+      task={task.id} plan={task.plan_id} onReview={async () => {
+        await reload();
+        go(linkToTask(task, "changes"));
+      }} />}
   </>;
 }
 

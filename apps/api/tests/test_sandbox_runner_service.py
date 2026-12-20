@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
+import pytest
 from repopilot_contracts import SandboxCommandRequest
 
 from app.core.config import settings
@@ -311,3 +312,59 @@ def test_runner_refuses_nested_links_when_copying_source(monkeypatch, tmp_path: 
     })
     assert code == 409 and result["status"] == "blocked"
     assert "regular source files" in result["blocked_reason"]
+
+
+def test_pytest_imports_the_local_src_package_in_the_selected_project(monkeypatch, tmp_path: Path) -> None:
+    run_id = uuid4()
+    workspace = tmp_path / str(run_id)
+    project = workspace / "component"
+    src = project / "src"
+    src.mkdir(parents=True)
+    (src / "versioned.py").write_text("value = 42\n")
+    (project / "test_version.py").write_text("import versioned\ndef test_value(): assert versioned.value == 42\n")
+    monkeypatch.setattr(runner_server, "WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(runner_server, "safe_environment", lambda: {"PATH": str(Path(sys.executable).parent)})
+    status, result = runner_server.execute_request({
+        "run_id": str(run_id), "workspace_path": str(workspace), "working_directory": "component",
+        "command": "python -m pytest", "timeout_seconds": 12,
+    })
+    assert status == 200 and result["status"] == "passed", result
+    assert "1 passed" in result["stdout"]
+    assert not (src / "__pycache__").exists()
+
+
+def test_src_import_path_is_exclusive_to_the_pytest_scratch_copy(tmp_path: Path) -> None:
+    from repopilot_policy_engine.command_workspace import command_workspace
+
+    (tmp_path / "src").mkdir()
+    for command in ("python3 -m pytest tests", "pytest", "python -m pytest"):
+        with command_workspace(tmp_path, tmp_path, command=command) as (cwd, env):
+            assert cwd != tmp_path and env["PYTHONPATH"] == str(cwd / "src")
+        assert not cwd.exists()
+    for command in ("npm test", "ruff check .", "mypy ."):
+        with command_workspace(tmp_path, tmp_path, command=command) as (_, env):
+            assert "PYTHONPATH" not in env
+
+
+def test_bounded_output_keeps_setup_diagnostics_and_totals_without_partial_lines():
+    from io import BytesIO
+
+    from repopilot_policy_engine.command_output import MAX_OUTPUT_BYTES, OMITTED, capture_output
+
+    line = "E   fixture 'version' not found\n"
+    start = line + "password=" + "a" * 9200 + "\n"
+    end = "FAILED tests/test_case.py::test_value\n16 failed, 127 passed in 0.05s\n"
+    out = capture_output(BytesIO((start + "end of the line\n" + end).encode()), runner_server.redact)
+    assert out.startswith(line) and out.endswith(end) and OMITTED.decode() in out
+    assert "aaaaa" not in out and len(out.encode()) <= MAX_OUTPUT_BYTES
+    assert capture_output(BytesIO(b"x" * 20000), runner_server.redact) == OMITTED.decode()
+
+
+@pytest.mark.parametrize("prefix", ["glpat-", "sntryu_", "ATAT", "lin_api_", "xoxb-", "github_pat_"])
+def test_runner_does_not_share_connector_values_before_or_after_log_truncation(prefix):
+    from repopilot_policy_engine.command_output import captured_text
+
+    value = prefix + "exampleNeverShare123456"
+    for mid in ("details", "x 🌳\n" * 3000):
+        out = captured_text(value + "\n" + mid + "\n" + value, runner_server.redact)
+        assert value not in out and "exampleNeverShare" not in out and len(out.encode()) <= 8000

@@ -2,7 +2,7 @@
 
 20 December 2026 · Local source builds · Original reference `7c6b620`
 
-**Scope.** This records reproducible engineering checks, real public read-only observations and synthetic cases. It does not establish production readiness, a speedup on other hardware or a reason every team would switch. There were no end-user interviews, external posts, payments, installations on live accounts or remote Git writes.
+**Scope.** The measurements below describe the initial redesign, through `90440c5`. The [field test record](FIELD_TESTS.md) covers the subsequent CLI, real model, report reader and draft PR work and the latest automated results. Neither round included end-user interviews or production deployment. The numbers describe a specific local system.
 
 The source Compose workflow and the release Compose definition both completed the six local workflows. The latter used local image overrides with pulls disabled. It did not fetch or publish a release from GHCR. The six workflows took 14.0 seconds on one fresh source installation and 12.9 seconds in the corresponding distribution test. After the runner changes they took 12.8 seconds from source and 12.4 seconds with the local images. These timings exclude build, startup, migration, MCP and provider tests. These are local observations.
 
@@ -25,7 +25,11 @@ make workspace-smoke
 make connector-smoke
 ```
 
+For the optional [Claude Code contract test](FIELD_TESTS.md#what-the-claude-test-proves), install the CLI and run `make connector-claude-smoke` on the disposable local stack before activating the simulated worker overlay.
+
 The benchmark must precede the task creation tests. It refuses a populated repository list. The migration verifier creates a temporary database, runs upgrades to the newest revision, downgrades to base, upgrades again and removes its own database. This requires appropriate local database permissions.
+
+### Initial redesign at `90440c5`
 
 | Check | Observation |
 | --- | --- |
@@ -113,4 +117,4 @@ The workspace page carries fewer tasks and omits full plans. The difference in p
 
 ## Boundaries still requiring live proof
 
-No authenticated Slack or Linear workspace, private GitHub installation, hosted coding subscription, paid model or write-enabled GitHub account was exercised. Hosted OAuth callbacks, posting a real draft, external CI for that draft and fresh release CodeQL evidence remain unverified. Inspect [connector permissions](INTEGRATIONS.md), [security boundaries](SECURITY.md) and [release requirements](RELEASE_CHECKLIST.md) before shared deployment.
+The [field tests](FIELD_TESTS.md) include a direct model request, signed-in Codex work and one public GitHub App draft with real CI results. Live Claude inference, authenticated Slack, Linear, Sentry, Jira Cloud and GitLab.com reads, private GitHub access, hosted OAuth callbacks and fresh release CodeQL evidence remain unverified. Inspect [connector permissions](INTEGRATIONS.md), [security boundaries](SECURITY.md) and [release requirements](RELEASE_CHECKLIST.md) before shared deployment.

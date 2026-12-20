@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { commandResult, commandSummary, countSummary, failureExcerpts, testCounts } from "./checks.ts";
+import { commandResult, commandSummary, countSummary, failureExcerpts, setupAdvice, testCounts } from "./checks.ts";
 
 test("pytest failure excerpts preserve the exact source line and capture the assertion before truncation", () => {
   const log = [
@@ -59,4 +59,21 @@ test("test counts come from a terminal runner summary and never infer the cause"
   assert.match(commandResult("failed", "failed"), /whether the failures match/);
   assert.match(commandResult("failed", "passed"), /failed on the original/);
   assert.equal(commandResult("blocked", "passed"), "Comparison incomplete.");
+});
+
+
+test("many failing test parameters leave room for setup errors and fixture guidance", () => {
+  const errors = [
+    "length_error = (", "E   fixture 'version' not found", ...Array.from({ length: 22 }, (_, i) =>
+      `FAILED tests/test_numbers.py::test_integer[${i}] - AssertionError`),
+    "FAILED tests/test_replace.py::test_version", "ERROR tests/test_main.py::test_dict",
+  ].join("\n");
+  const lines = failureExcerpts(errors).map(row => row.text);
+  assert.deepEqual(lines, ["E   fixture 'version' not found", "ERROR tests/test_main.py::test_dict",
+    "FAILED tests/test_numbers.py::test_integer[0] - AssertionError", "FAILED tests/test_replace.py::test_version"]);
+  assert.deepEqual(failureExcerpts("length_error = (\n"), []);
+  assert.match(setupAdvice("python -m pytest", errors), /conftest\.py/);
+  assert.match(setupAdvice("pytest", "ERROR collecting tests/test.py"), /collection/);
+  assert.match(setupAdvice("pytest", "ModuleNotFoundError: No module named app"), /module/);
+  assert.equal(setupAdvice("npm test", errors), "");
 });

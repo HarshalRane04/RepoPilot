@@ -1,4 +1,5 @@
 import { request } from "node:http";
+import { uuid } from "./config.mjs";
 
 const problems = new Map([
   [400, "Check that the connector and local service are on the same version."],
@@ -16,13 +17,20 @@ export class Unavailable extends Error {}
 // Only fixed paths under this startup task are reachable. No redirects, proxy,
 // cookies, inherited credentials or raw error bodies cross the stdio boundary.
 export function callLocal(settings, operation, data, signal) {
+  if (operation === "progress" && !uuid.test(settings.session)) throw new Unavailable("Invalid coding session.");
+  const { repair } = settings;
   const [suffix, intent] = {
+    open: ["/sessions", "start-coding-session"],
+    progress: ["/sessions/" + settings.session, "report-coding-progress"],
     status: [settings.brief ? "?brief=true" : ""],
     checks: ["/checks"],
-    failure: ["/failure", "read-failure"],
-    file: ["/file", "read-plan-file"],
-    draft: ["/draft", "propose-for-plan"],
+    verify: ["/failure", repair ? "verify-repair" : "verify-failure"],
+    failure: ["/failure", repair ? "read-repair" : "read-failure"],
+    file: ["/file", repair ? "read-repair-file" : "read-plan-file"],
+    draft: ["/draft", repair ? "propose-repair" : "propose-for-plan"],
   }[operation];
+  if (repair && ["file", "draft", "open"].includes(operation)) data = { ...data, repair };
+  if (repair && (operation === "failure" || operation === "verify")) data = { ...data, run: repair.run };
   const body = intent ? Buffer.from(JSON.stringify(data)) : null;
   return new Promise((resolve, reject) => {
     const offline = () => reject(new Unavailable("Could not reach RepoPilot on this device. Check the API port and local session."));
@@ -58,6 +66,13 @@ export function callLocal(settings, operation, data, signal) {
           const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           if (result.task !== settings.task || (operation === "file" &&
              (result.plan !== settings.read || result.path !== data.path))) throw new Error();
+          if (repair && operation === "file" &&
+            (result.repair?.run !== repair.run || result.repair?.digest !== repair.digest)) throw new Error();
+          if (repair && operation === "failure" && result.run !== repair.run) throw new Error();
+          if (operation === "open" && (!uuid.test(result.session) || result.status !== "running" ||
+              result.client !== data.client || result.proposing !== data.proposing ||
+              (data.plan && data.plan !== result.plan))) throw new Error();
+          if (operation === "progress" && result.session !== settings.session) throw new Error();
           resolve(result);
         } catch {
           reject(new Unavailable("This response does not match the selected task."));

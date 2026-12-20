@@ -366,7 +366,7 @@ class DraftPullRequestService:
                 "Retrying reuses only an identical branch and draft."
             ) from exc
 
-        issue_comment_posted = issue.number > 0 and not prior
+        issue_comment_posted = request.comment_on_issue and issue.number > 0 and not prior
         issue_comment_error: str | None = None
         try:
             if issue_comment_posted:

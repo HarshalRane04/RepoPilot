@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import fnmatch
+import re
+from pathlib import PurePosixPath
 import shlex
 from dataclasses import dataclass, field
 
@@ -71,10 +73,28 @@ class PolicyConfig:
 class PolicyEngine:
     config: PolicyConfig = field(default_factory=PolicyConfig)
 
+    @staticmethod
+    def is_file_target(path: str) -> bool:
+        """Write permissions name individual repository files, never globs or directories."""
+        if not path or len(path) > 240 or not path.isprintable() or any(c in path for c in "\\:*?<>|"):
+            return False
+        parts = path.split("/")
+        if any(not item or item.strip() != item or item.endswith(".") or item.casefold() == ".git" for item in parts):
+            return False
+        # Files without a suffix (e.g. Dockerfile) must still reach risk review.
+        return bool(re.fullmatch(r"\.[\w+-]+", PurePosixPath(path).suffix) or re.fullmatch(r"[.\w-]+", parts[-1]))
+
     def evaluate_plan(self, plan: ImplementationPlan) -> PolicyDecision:
         if len(plan.commands_to_run) > self.config.max_commands_without_approval:
             return PolicyDecision(decision=PolicyDecisionType.DENY, reason="Narrow validation to at most six commands.")
         paths = list(dict.fromkeys(plan.files_to_modify + plan.tests_to_add))
+        invalid = [path for path in paths if not self.is_file_target(path)]
+        if invalid or len({path.casefold() for path in paths}) != len(paths):
+            return PolicyDecision(
+                decision=PolicyDecisionType.DENY,
+                reason="Revise the write scope to use distinct repository-relative file paths.",
+                blocked_patterns=invalid,
+            )
         if len(paths) > self.config.max_files_changed_without_approval:
             return PolicyDecision(
                 decision=PolicyDecisionType.ESCALATE,

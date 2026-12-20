@@ -61,7 +61,7 @@ test("focus follows keyboard selection, preserves history and opens the correspo
   })) as Task[];
   const queue = { items, offset: 0, limit: 40, total: 3, counts: { all: 3, active: 1, blocked: 1, review: 1, done: 0 } };
   const value = {
-    data: { user: { username: "dev", role: "admin" }, repositories: [{ id: "r", owner: "local", name: "test" }], queue },
+    data: { runtime: { environment: "local" }, user: { username: "dev", role: "admin" }, repositories: [{ id: "r", owner: "local", name: "test" }], queue },
     route: currentRoute("#agent-runs"), characterKeys: true,
   } as unknown as WorkspaceContext;
   window.history.replaceState({ existing: "preserve me" }, "");
@@ -191,7 +191,7 @@ test("saved agent views restore a local filter before querying and cannot silent
     const [id, setScope] = useState<string | null>(null);
     const repositories = available ? [{ id: item.repository, name: "window", owner: "dev" }] : [];
     const value = {
-      data: { user: { username: "dev", role: "admin" }, repositories, queue },
+      data: { runtime: { environment: "local" }, user: { username: "dev", role: "admin" }, repositories, queue },
       route: currentRoute(viewLink(item)), scope: repositories.find(r => r.id === id), setScope,
     } as unknown as WorkspaceContext;
     return <SWRConfig value={config}><WorkspaceProvider.Provider value={value}>
@@ -320,4 +320,129 @@ test("the coding handoff distinguishes identical titles and reaches tasks beyond
   assert.ok(requests.some(url => url.includes("offset=40")));
   await act(async () => main.querySelector<HTMLButtonElement>('[aria-label="Previous page"]')!.click());
   assert.deepEqual(refs(), ["T-1 · 9a1a1e5", "T-1 · 81f53c9"]);
+});
+
+
+test("session progress is owner-only, keeps concurrent clients independent and links only the recorded return", async t => {
+  const { root, main, window } = await setup(t);
+  const { WorkspaceProvider } = await import("../app/data");
+  const { CodingSessions } = await import("../app/components/coding-sessions");
+  const { SWRConfig } = await import("swr");
+  const time = "2026-12-13T11:00:00Z";
+  const row = {
+    session: "one", task: "t", client: "claude", status: "no_proposal", proposing: true,
+    plan: "old", version: 2, calls: { task_status: 1 }, started_at: time, updated_at: time,
+  };
+  const requests: string[] = [];
+  globalThis.fetch = async input => {
+    const url = new URL(String(input));
+    requests.push(url.pathname + url.search);
+    return Response.json({ sessions: [row, { ...row, client: "codex", session: "two", status: "proposed",
+      proposal: "new", proposal_version: 3, calls: { read_lines: 3, propose_lines: 1 } }] });
+  };
+  let opens = 0;
+  const config = { provider: () => new Map(), dedupingInterval: 0 };
+  const mount = async (mode: string, plan: string) => {
+    const value = { data: { user: { role: "owner", mode }, runtime: { environment: "local" } } } as unknown as WorkspaceContext;
+    await act(async () => root.render(<SWRConfig value={config}><WorkspaceProvider.Provider value={value}>
+      <CodingSessions view="history" task="t" plan={plan} onReview={() => { opens++; }} />
+    </WorkspaceProvider.Provider></SWRConfig>));
+  };
+  await mount("github-oauth", "old");
+  assert.equal(requests.length, 0);
+  await mount("local-dev-header-auth", "old");
+  assert.equal(requests[0], "/integrations/sessions?task=t");
+  assert.match(main.textContent || "", /Claude Code.*No proposal returned.*Codex.*Submitted v3.*Read file lines ×3/);
+  assert.equal(main.querySelectorAll("button").length, 1);
+  await act(async () => { main.querySelector("button")!.dispatchEvent(new window.MouseEvent("click", { bubbles: true })); });
+  assert.equal(opens, 1);
+  await mount("local-dev-header-auth", "new");
+  assert.equal(main.querySelectorAll("button").length, 0);
+});
+
+
+test("PR checks compare on demand, preserve the exact check and protect an existing task draft", async t => {
+  const { root, main, window } = await setup(t);
+  const { PullChecks } = await import("../app/work/pull-checks");
+  const { WorkspaceProvider } = await import("../app/data");
+  const { draftKey, loadDraft, saveDraft, emptyDraft } = await import("../app/lib/drafts");
+  const { SWRConfig } = await import("swr");
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: window.sessionStorage });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "sessionStorage", previous);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  });
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  const head = "a".repeat(40);
+  const base = "b".repeat(40);
+  const check = { source: "checks", name: "test", run_id: "17", status: "failure" };
+  const pull = {
+    repository: "org/core", number: 7, url: "https://github.com/org/core/pull/7", id: "save", version: 4,
+    head, base, warnings: [], checks: [check], failed: 1, check_count: 1, succeeded: 0,
+  } as unknown as Parameters<typeof PullChecks>[0]["pull"];
+  const repo = {
+    name: "core", owner: "local", id: "copy", snapshot: true, index_id: "source", index_status: "ready",
+    test_file_count: 0, indexed_file_count: 4, base_sha: head, last_indexed_sha: head,
+  };
+  const value = { data: {
+    runtime: { environment: "local" }, user: { mode: "local-dev-header-auth", role: "owner", username: "dev" },
+    queue: { total: 2, items: [
+      { id: "original", reference_url: pull.url + "/checks?check_run_id=17", source_ref: head, status: "investigated", number: -4 },
+      { id: "wrong", reference_url: pull.url + "/checks?check_run_id=17", source_ref: base, status: "investigated", number: -5 },
+    ] },
+    repositories: [repo, { ...repo, id: "dirty", worktree_count: 1 }, { ...repo, id: "older", base_sha: base }],
+  } } as unknown as WorkspaceContext;
+  const calls: string[] = [];
+  const link = pull.url + "/checks?check_run_id=17";
+  globalThis.fetch = async (input, options) => {
+    const request = new URL(String(input));
+    calls.push(request.pathname);
+    if (request.pathname === "/workspace/queue") {
+      assert.equal(request.searchParams.get("q"), link);
+      return Response.json({ items: [
+        { title: "Earlier investigation", id: "old", reference_url: link, number: -3, status: "needs_edits" },
+        { title: "Unrelated", reference_url: link + "9" },
+      ] });
+    }
+    assert.equal(request.pathname, "/saved-pulls/save/compare-checks");
+    assert.deepEqual(JSON.parse(String(options?.body)), { version: 4 });
+    return Response.json({ id: "save", head, base, version: 4, checks: [{ ...check, match: "matched", base: { status: "success" },
+      job: { workflow: "CI", run: "10", steps: ["Validate input"] } }] });
+  };
+  const key = draftKey("dev", repo.id);
+  assert.ok(saveDraft(key, { ...emptyDraft(), title: "Keep my edits" }));
+  const click = async (label: string) => {
+    const target = Array.from(main.querySelectorAll("button")).find(b => b.textContent === label);
+    assert.ok(target, label);
+    await act(async () => target.click());
+  };
+  await act(async () => root.render(<SWRConfig value={{ provider: () => new Map() }}>
+    <WorkspaceProvider.Provider value={value}><PullChecks pull={pull} disabled={false} /></WorkspaceProvider.Provider>
+  </SWRConfig>));
+  assert.deepEqual(calls, []);
+  assert.equal(main.querySelector(".ci-task-link")?.getAttribute("href"), "#issues/original?tab=plan");
+  assert.match(main.querySelector(".ci-task-link")!.textContent!, /Read finding/);
+  assert.equal(main.querySelectorAll(".ci-task-link").length, 1);
+  await click("Compare with base");
+  assert.match(main.textContent!, /1 of 1 matched/);
+  assert.ok(main.querySelector('a[href="https://github.com/org/core/actions/runs/10/job/17"]'));
+  await click("Draft task");
+  assert.match(main.textContent!, /Earlier investigation/);
+  assert.doesNotMatch(main.textContent!, /Unrelated/);
+  const picker = main.querySelector<HTMLSelectElement>('select[aria-label="PR head snapshot"]')!;
+  assert.deepEqual(Array.from(picker.options).map(o => o.value), ["", "copy"]);
+  await act(async () => {
+    picker.value = "copy";
+    picker.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  assert.match(main.textContent!, /already has a draft/);
+  assert.match(main.textContent!, /no detected tests/);
+  const command = main.querySelector<HTMLSelectElement>("dialog label select")!;
+  assert.equal(command.selectedOptions[0].textContent, "Investigate first");
+  assert.equal(command.value, "");
+  assert.equal([...main.querySelectorAll("button")].find(b => b.textContent?.trim() === "Open new draft")?.disabled, true);
+  assert.equal(loadDraft(key).title, "Keep my edits");
+  assert.deepEqual(calls, ["/saved-pulls/save/compare-checks", "/workspace/queue"]);
 });

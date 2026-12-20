@@ -15,6 +15,8 @@ export const states: Record<TaskStatus, { label: string; action: string; tone: T
   ready: { label: "Approved", action: "Run plan", tone: "positive", tab: "plan" },
   needs_info: { label: "Needs details", action: "Add details", tone: "warning", tab: "plan" },
   needs_plan: { label: "Unplanned", action: "Create plan", tone: "muted", tab: "plan" },
+  investigating: { label: "Needs investigation", action: "Inspect check", tone: "warning", tab: "plan" },
+  investigated: { label: "Investigated", action: "Read finding", tone: "info", tab: "plan" },
   needs_edits: { label: "Needs edits", action: "Update plan", tone: "warning", tab: "plan" },
   running: { label: "Running", action: "View run", tone: "info", tab: "activity" },
   queued: { label: "Queued", action: "View queue", tone: "info", tab: "activity" },
@@ -102,11 +104,11 @@ export function plain(text?: string | null) {
 
 const eventLabels: Record<string, string> = {
   TRIAGE_ISSUE: "Triage request", IMPORT_CHANGE: "Import edits", RETRIEVE_CONTEXT: "Look up source",
-  GENERATE_PLAN: "Prepare plan", POLICY_REVIEW_PLAN: "Check policy", WAIT_FOR_APPROVAL: "Plan approval",
+  GENERATE_PLAN: "Prepare plan", POLICY_REVIEW_PLAN: "Check policy", WAIT_FOR_APPROVAL: "Plan decision",
   CREATE_BRANCH: "Prepare workspace", IMPLEMENT_PATCH: "Implement changes", GENERATE_TESTS: "Prepare tests",
   RUN_LOCAL_VALIDATION: "Run checks", RUN_SECURITY_CHECKS: "Scan for risks", OPEN_DRAFT_PR: "Create draft record",
   PUBLISH_REVIEW: "Review before publishing", WAIT_FOR_CI: "Wait for CI", LOCAL_REVIEW: "Local patch ready",
-  LOCAL_REVIEWED: "Review completed", ORCHESTRATE_RUN: "Run workflow", VALIDATION_STARTED: "Start check",
+  INVESTIGATED: "Finding recorded", LOCAL_REVIEWED: "Review completed", ORCHESTRATE_RUN: "Run workflow", VALIDATION_STARTED: "Start check",
   VALIDATION_COMPLETE: "Check finished", SANDBOX_WAIT: "Waiting for sandbox",
   "MODEL:implementation_explorer": "Inspect source with model",
   "MODEL:implementation_agent": "Propose edits with model",

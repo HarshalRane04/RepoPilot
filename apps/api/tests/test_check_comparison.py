@@ -363,3 +363,39 @@ def test_annotate_only_same_source_directory_normalized_command_and_issue(pendin
     pending.plan.plan_json["working_directory"] = "."
     pending.plan.issue_id = uuid4()
     assert compare() is None
+
+
+@pytest.mark.parametrize("status", ["failed", "blocked", "passed"])
+def test_historical_original_is_read_only_and_belongs_to_the_selected_run(pending, status):
+    preview = original(pending)[0]
+    command = preview["command"]
+    original(pending, preview["scope_hash"])
+    job = pending.rows[SourceCheck]
+    job.status = status
+    job.artifact_id = uuid4()
+    old = pending.rows[AgentRun]
+    old.state = "CANCELLED"
+    pending.plan.approval_status = "revised"
+    pending.plan.plan_json.update(working_directory=preview["working_directory"])
+
+    def view(actor="local-owner", run_id=old.id):
+        return asyncio.run(origin.recorded_original(pending.db, pending.plan, run_id=run_id, actor=actor))
+
+    saved = view()
+    assert saved["available"] and saved["command"] == command
+    assert saved["result"]["status"] == status and saved["result"]["artifact_id"] == str(job.artifact_id)
+    assert saved["result"]["source_run_id"] == str(old.id)
+    with pytest.raises(ValueError):
+        original(pending, preview["scope_hash"])
+    assert not view(actor="new-owner")["available"]
+    assert not view(run_id=uuid4())["available"]
+    for key, value in [("commands_to_run", ["npm test"]), ("working_directory", "elsewhere"), ("source", None)]:
+        prior = pending.plan.plan_json[key]
+        pending.plan.plan_json[key] = value
+        assert not view()["available"]
+        pending.plan.plan_json[key] = prior
+    job.run_id = uuid4()
+    assert not view()["available"]
+    job.run_id = old.id
+    job.status = "running"
+    assert not view()["available"]

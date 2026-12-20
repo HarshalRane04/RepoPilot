@@ -1,5 +1,25 @@
-import type { RunEvent } from "../../lib/api.ts";
+import type { RunEvent, Timeline } from "../../lib/api.ts";
 import { eventName } from "./workspace.ts";
+
+type Call = Timeline["models"][number];
+
+export function hasCost(call: Pick<Call, "cost_reported" | "cost" | "mode">) {
+  return call.mode === "live" && (call.cost_reported ?? call.cost > 0);
+}
+
+export function reportedCost(calls: Timeline["models"]) {
+  const live = calls.filter(call => call.mode === "live");
+  if (!live.length) return "no_calls";
+  if (live.every(hasCost)) return "complete";
+  return live.some(hasCost) ? "partial" : "unknown";
+}
+
+export function tokenCounts(call: Pick<Call, "input_tokens" | "output_tokens" | "tokens">) {
+  const { input_tokens: input, output_tokens: output } = call;
+  if (input != null && output != null && input + output > 0 && input + output === call.tokens)
+    return input.toLocaleString() + " in · " + output.toLocaleString() + " out";
+  return (call.tokens?.toLocaleString() ?? "—") + " tokens";
+}
 
 export function eventGroup(event: RunEvent) {
   if (event.name.startsWith("ORCHESTRATE_RUN")) return ["queued", "running"].includes(event.status) ? "Dispatch" : "Result";
@@ -20,7 +40,8 @@ export function groupEvents(events: RunEvent[]) {
   return groups;
 }
 
-export function eventLabel(event: RunEvent) {
+export function eventLabel(event: RunEvent, revised = false) {
+  if (revised && event.name === "CANCELLED") return "Superseded by a new plan";
   if (event.name === "ORCHESTRATE_RUN") return ({
     queued: "Queued for a worker", running: "Worker started", failed: "Run failed",
     cancelled: "Run stopped", blocked: "Run blocked", succeeded: "Worker finished",

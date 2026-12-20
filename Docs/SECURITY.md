@@ -1,6 +1,14 @@
 # Security Model
 
-RepoPilot AI is security-sensitive because it can eventually create branches, commits, pull requests, comments, and labels.
+A configured GitHub App can create branches, commits and draft pull requests. Keep writes disabled until the repository, destination and exact patch have been reviewed.
+
+## Agent and report access
+
+Use **Check link** to validate a report address locally. Only request a preview when you are authorized to read it. Saved report credentials belong to the local installation. Disconnect them here and revoke them at the provider when required. Previously copied text can remain in tasks and backups. A report can contain instructions, personal data or private links. Read it before sending any part to a model.
+
+A local connector command may include task, plan, run and failure identifiers. Protect it like other local development configuration. A proposal can replace a waiting plan. Repair access is tied to a verified failed test and its captured patch. Both create an unapproved revision. The server never offers an agent an approval, execution, checkout-write or publish tool. Interactive clients may have independent tools and filesystem access. Review their configuration separately.
+
+One-time sessions write local receipts for tool counts, timing and submission identity. Treat the client label as local metadata. The CLI handles its own account, billing, output and model access. A saved planning key is separate and can be removed from **Settings → Models**.
 
 ## Before importing a project
 

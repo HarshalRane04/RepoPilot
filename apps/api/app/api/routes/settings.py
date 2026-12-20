@@ -146,6 +146,12 @@ class GitHubAppConfigRequest(BaseModel):
             return cleaned.replace("\\n", "\n") if cleaned else None
         return value
 
+
+class StoredModelKey(BaseModel, extra="forbid"):
+    provider: str = Field(min_length=1, max_length=64)
+    revision: str = Field(min_length=1, max_length=64)
+
+
 class ModelProviderConfigRequest(BaseModel):
     provider: str = Field(min_length=1, max_length=64)
     model: str = Field(min_length=1, max_length=256)
@@ -329,6 +335,7 @@ async def model_options(current_user: CurrentUser = Depends(get_current_user)) -
             "tested_at": config.model_completion_tested_at if verified else None,
             "api_key_configured": _configured_value(config.model_api_key),
         },
+        "saved_key": runtime_secret_store().saved_model_key(),
         "can_use_local": config.environment == "local" and not config.embedding_source_transfer_enabled,
         "fallback_enabled": config.allow_model_fallback,
         "embedding_source_transfer_enabled": config.embedding_source_transfer_enabled,
@@ -428,6 +435,23 @@ async def use_local_planner(
     if config.model_api_key_provider:
         values["MODEL_API_KEY_PROVIDER"] = config.model_api_key_provider
     runtime_secret_store().save_values(values, clear=MODEL_CHECKS | {"MODEL_BASE_URL", "MODEL_REASONING_LEVEL"})
+    return {"provider": "mock"}
+
+
+@router.post("/models/forget")
+async def forget_model_key(
+    request: StoredModelKey,
+    current_user: CurrentUser = Depends(get_current_user),
+    x_repopilot_intent: str | None = Header(default=None),
+) -> dict[str, str]:
+    _require_owner(current_user)
+    if x_repopilot_intent != "forget-model-key":
+        raise HTTPException(status_code=400, detail="Confirm removal of the stored provider key.")
+    config = effective_settings()
+    if config.environment != "local" or config.embedding_source_transfer_enabled:
+        raise HTTPException(status_code=409, detail="Use a local installation with external embeddings disabled.")
+    if not runtime_secret_store().forget_model_key(request.provider, request.revision):
+        raise HTTPException(status_code=409, detail="Saved credentials changed. Refresh settings before removing a key.")
     return {"provider": "mock"}
 
 
@@ -531,6 +555,8 @@ async def runtime_policy() -> dict[str, object]:
         "allowed_commands": list(config.allowed_commands),
         "blocked_command_fragments": list(config.blocked_command_fragments),
         "max_cost_per_run": effective.max_cost_per_run,
+        "max_tokens_per_run": effective.max_tokens_per_run,
+        "max_llm_calls_per_run": effective.max_llm_calls_per_run,
         "cost_currency": "USD",
     }
 

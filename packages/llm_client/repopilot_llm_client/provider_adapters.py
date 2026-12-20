@@ -137,17 +137,22 @@ def extract_completion_cost(*, provider_id: str, payload: Any) -> float:
     safely fall back to zero.
     """
 
+    return reported_completion_cost(provider_id=provider_id, payload=payload) or 0.0
+
+
+def reported_completion_cost(*, provider_id: str, payload: Any) -> float | None:
+    """Distinguish an explicitly free request from a provider omitting cost."""
     if not isinstance(payload, dict):
-        return 0.0
+        return None
     usage_key = "usageMetadata" if provider_id.strip().lower() == "google" else "usage"
     usage = payload.get(usage_key)
     if not isinstance(usage, dict):
-        return 0.0
+        return None
     for key in ("cost", "total_cost"):
         cost = _non_negative_float(usage.get(key))
         if cost is not None:
             return cost
-    return 0.0
+    return None
 
 
 def _non_negative_int(value: Any) -> int:

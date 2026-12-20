@@ -37,6 +37,9 @@ export type RepositoryResponse = {
   snapshot?: boolean;
   is_sample?: boolean;
   base_sha?: string | null;
+  worktree_count?: number;
+  git_links?: Record<string, string>;
+  omitted_config_count?: number;
   indexed_repository_id?: string | null;
 };
 
@@ -88,6 +91,7 @@ export type RunSummary = {
   total_tokens: number;
   total_cost: number;
   cost_currency?: "USD";
+  cost_reported?: boolean | null;
   started_at: string;
   completed_at: string | null;
   latest_step: string | null;
@@ -208,8 +212,20 @@ export type IssueResponse = {
   };
 };
 
+export type CheckFinding = {
+  outcome: "both" | "head" | "unreproduced" | "inconclusive";
+  snapshot: string;
+  run: string;
+  notes: string;
+  reviewer: string;
+  recorded_at: string;
+};
+
 export type ImplementationPlanPayload = {
+  check_finding?: CheckFinding;
   submitted_via?: "mcp";
+  coding_client?: "codex" | "claude";
+  agent_repair?: { run: string; digest: string };
   summary?: string | null;
   files_to_inspect?: string[];
   files_to_modify?: string[];
@@ -224,7 +240,7 @@ export type ImplementationPlanPayload = {
   rollback_plan?: string | null;
   context?: SourceContext;
   source?: SourcePin;
-  proposal?: ImportScope & { revised_from?: ImportScope; kind?: "supplied" | "exact"; run_id?: string; patch_hash: string; changed_files: ChangedFile[] };
+  proposal?: ImportScope & { revised_from?: ImportScope; kind?: "supplied" | "exact" | "connected"; run_id?: string; patch_hash: string; changed_files: ChangedFile[] };
   execution_blocker?: string;
   execution_model?: { provider: string; model: string };
   policy_decision?: PolicyDecision;
@@ -388,6 +404,8 @@ export type PolicyResponse = {
   allowed_commands: string[];
   blocked_command_fragments: string[];
   max_cost_per_run: number;
+  max_tokens_per_run: number;
+  max_llm_calls_per_run: number;
   cost_currency: "USD";
 };
 
@@ -500,7 +518,7 @@ export type PolicyDecision = {
   required_approvals?: string[];
 };
 export type TaskStatus = "approval" | "ready" | "needs_info" | "needs_plan" | "running" | "queued" | "blocked"
-  | "needs_edits" | "local_review" | "ready_for_review" | "publish" | "ci" | "reviewed" | "cancelled" | "rejected" | "closed";
+  | "needs_edits" | "investigating" | "investigated" | "local_review" | "ready_for_review" | "publish" | "ci" | "reviewed" | "cancelled" | "rejected" | "closed";
 export type QueueView = "all" | "attention" | "active" | "review" | "waiting" | "done" | "blocked";
 export type Task = {
   id: string;
@@ -551,6 +569,9 @@ export type TaskDetail = {
   issue: IssueResponse;
   history: Array<{
     id: string;
+    captured_hash?: string | null;
+    coding_client?: "codex" | "claude" | null;
+    revised?: boolean;
     plan_id: string | null;
     version: number | null;
     state: string;
@@ -604,6 +625,9 @@ export type Timeline = {
     model: string;
     created_at: string;
     cost: number;
+    cost_reported?: boolean | null;
+    input_tokens?: number | null;
+    output_tokens?: number | null;
     tokens: number;
     latency_ms: number;
   }>;
@@ -629,6 +653,14 @@ export type Patch = {
   artifact_id: string | null;
   changed_files: ChangedFile[];
   warning: string | null;
+};
+export type AttemptComparison = Pick<Patch, "diff" | "changed_files" | "patch_hash"> & {
+  earlier_run_id: string;
+  earlier_hash: string;
+  run_id: string;
+  earlier_validation: string;
+  earlier_scan: string;
+  same_checks: boolean;
 };
 export type ComparisonResult = {
   scope_hash?: string;
@@ -714,6 +746,9 @@ export type Project = {
   name: string;
   files: SourceFile[];
   base_sha?: string;
+  worktree_paths?: string[];
+  git_links?: Record<string, string>;
+  omitted_config_count?: number;
   proposal?: ImportScope & { title: string; command: string; additional_commands?: string[]; files: SourceFile[]; added_paths?: string[] };
 };
 export type SnapshotResult = {

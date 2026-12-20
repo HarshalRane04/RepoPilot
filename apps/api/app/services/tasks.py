@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.models import AgentRun, AgentStep, Issue, Repository, utc_now
 from app.services.audit import record_audit
+from app.services.report_links import check_reference
 from app.services.runtime_secrets import effective_settings
 from app.services.security_envelope import redact_data, redact_text, stable_json_hash
 from app.services.triage import TriageService
@@ -60,9 +61,13 @@ async def triage_task(
         run = AgentRun(issue_id=issue.id, state=AgentRunState.TRIAGE_ISSUE.value, model_used=effective_settings(settings).model_name)
         db.add(run)
         await db.flush()
-    result = await TriageService().triage_with_model(
-        db, run_id=run.id, issue_id=str(issue.id), title=issue.title, body=issue.body_text or "",
-    )
+    service = TriageService()
+    if check_reference(issue.reference_url):
+        result = service.triage_check(issue_id=str(issue.id), title=issue.title, body=issue.body_text or "")
+    else:
+        result = await service.triage_with_model(
+            db, run_id=run.id, issue_id=str(issue.id), title=issue.title, body=issue.body_text or "",
+        )
     issue.issue_type = result.issue_type.value
     issue.complexity = result.complexity.value
     issue.risk_score = result.risk_score

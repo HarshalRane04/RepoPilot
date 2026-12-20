@@ -2,9 +2,10 @@ import { useState } from "react";
 import { Activity, ChevronRight, Cpu, FileClock, Search } from "lucide-react";
 import type { RunEvent, Timeline } from "../../lib/api";
 import { useClock, useResource } from "../data";
-import { eventLabel, eventStatus, eventTime, groupEvents } from "../lib/activity";
+import { eventLabel, eventStatus, eventTime, groupEvents, hasCost, reportedCost, tokenCounts } from "../lib/activity";
 import { duration, eventTone, formatDate, isActive, plain } from "../lib/workspace";
 import { awaitingUsage, laneFor, type Lane } from "../lib/agents";
+import { attemptSummary } from "../lib/attempts";
 import { RunTiming } from "../components/run-timing";
 import { formatUsd } from "../lib/operator-console-state";
 import { Badge, Button, CopyButton, Empty, ErrorBox, Loading, Notice } from "../components/ui";
@@ -12,7 +13,7 @@ import { DownloadFile } from "../components/download";
 import { useDesk } from "./desk";
 
 export function ActivityLog({ timeline }: { timeline: Timeline }) {
-  const { link, task, history } = useDesk();
+  const { link, task, history, issue } = useDesk();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState(() =>
     task.status === "blocked" && task.failure_stage === "edits" && timeline.events.some(e => eventTone(eventStatus(e)) === "danger")
@@ -20,18 +21,20 @@ export function ActivityLog({ timeline }: { timeline: Timeline }) {
   const [lane, setLane] = useState<Lane>();
   const active = isActive(task);
   const stopped = task.status === "cancelled";
+  const revised = stopped && task.approval_status === "revised";
   const now = useClock(active ? 1000 : 60_000);
   const events = timeline.events.filter(event => {
     if (lane && laneFor(event) !== lane) return false;
     if (category === "errors" && eventTone(eventStatus(event)) !== "danger") return false;
     if (category === "tools" && !event.name.startsWith("TOOL_CALL:")) return false;
-    return [event.name, eventLabel(event), event.command, event.file, event.reason, eventStatus(event, stopped)].filter(Boolean).join(" ")
+    return [event.name, eventLabel(event, revised), event.command, event.file, event.reason, eventStatus(event, stopped)].filter(Boolean).join(" ")
       .toLowerCase().includes(query.trim().toLowerCase());
   });
   const groups = groupEvents(events);
   const firstFailure = events.find(event => eventTone(eventStatus(event)) === "danger" && event.reason);
   const max = Math.max(1, ...timeline.events.map(e => eventTime(e) || 0));
   const count = timeline.events.length;
+  const coverage = reportedCost(timeline.models);
   return <div className="split-detail activity-layout">
     <article className="activity">
       <RunTiming timeline={timeline} now={now} active={active} focus={lane} choose={setLane} />
@@ -48,11 +51,11 @@ export function ActivityLog({ timeline }: { timeline: Timeline }) {
       </Notice>}
       {lane && <button className="scope-pill" onClick={() => setLane(undefined)}>{lane} · Clear stage</button>}
       {timeline.truncated && <Notice>Showing the latest 200 events. Open Trace for the full record.</Notice>}
-      <span className="sr-only" aria-live="polite">{count} events · {plain(task.state)}</span>
+      <span className="sr-only" aria-live="polite">{count} events · {revised ? "Superseded" : plain(task.state)}</span>
       {!events.length && <Empty icon={Activity} title={count ? "No matching events" : "Waiting for the first event"} />}
       {groups.map(({ title, events: items }) => <section className="event-group" key={items[0].id}>
         <h3><span>{title}</span><small>{items.length}</small></h3>
-        <ol>{items.map(event => <EventLine key={event.id} event={event} max={max} stopped={stopped} firstFailure={event === firstFailure} />)}</ol>
+        <ol>{items.map(event => <EventLine key={event.id} event={event} max={max} stopped={stopped} revised={revised} firstFailure={event === firstFailure} />)}</ol>
       </section>)}
     </article>
     <aside className="plan-side">
@@ -64,32 +67,40 @@ export function ActivityLog({ timeline }: { timeline: Timeline }) {
           {timeline.completed_at && <div><dt>Ended</dt><dd>{formatDate(timeline.completed_at)}</dd></div>}
           <div><dt>Events</dt><dd>{count}{timeline.truncated && "+"}</dd></div>
           <div><dt>Tokens</dt><dd>{timeline.total_tokens.toLocaleString()}</dd></div>
-          <div><dt>Reported cost</dt><dd>{formatUsd(timeline.total_cost)}</dd></div>
+          {coverage !== "no_calls" && <div><dt>Reported cost</dt><dd>{coverage === "unknown" ? "Not reported" :
+            formatUsd(timeline.total_cost) + (coverage === "partial" ? " · partial" : "")}</dd></div>}
         </dl>
+        {["unknown", "partial"].includes(coverage) && <p className="small quiet">
+          Some calls have no price. Check your provider’s usage page for billed amounts.
+        </p>}
         <a href={link("trace")} className="text-link">Full trace <ChevronRight size={14} /></a>
       </section>
       <section>
         <h3><Cpu size={15} />Model calls</h3>
+        {issue.plan?.plan.submitted_via === "mcp" && <p className="quiet">Check your coding tool account for external usage. It is excluded from these totals.</p>}
         {!timeline.models.length && <p className="quiet">{timeline.model?.startsWith("mock") ?
-          "Local planner · No model calls." : "No model calls recorded for this attempt."}</p>}
+          "Local planner · No RepoPilot model calls." : "No RepoPilot model calls recorded for this attempt."}</p>}
         {timeline.models.map(model => <div key={model.id} className="model-call">
           <div className="spread"><strong>{plain(model.agent_name)}</strong><Badge>{model.mode}</Badge></div>
           <code>{model.provider}/{model.model}</code>
-          <small>{model.tokens?.toLocaleString() ?? "—"} tokens · {formatUsd(model.cost)} · {duration(model.latency_ms)}</small>
+          <small>{tokenCounts(model)} · {model.mode === "live" &&
+            (hasCost(model) ? formatUsd(model.cost) + " · " : "Cost unavailable · ")}{duration(model.latency_ms)}</small>
         </div>)}
       </section>
       {history.length > 1 && <section><h3>Attempts</h3>
         {history.map(run => <a className="attempt" key={run.id} aria-current={timeline.id === run.id ? "page" : undefined}
           href={`#runs/${run.id}?tab=activity`}><code>{run.id.slice(0, 8)}</code>
-          <span>v{run.version || "—"} · {plain(run.state)}</span></a>)}
+          <span>{attemptSummary(run)}</span></a>)}
       </section>}
     </aside>
   </div>;
 }
 
-function EventLine({ event, max, firstFailure, stopped }: { event: RunEvent; max: number; firstFailure: boolean; stopped: boolean }) {
+function EventLine({ event, max, firstFailure, stopped, revised }: {
+  event: RunEvent; max: number; firstFailure: boolean; stopped: boolean; revised: boolean;
+}) {
   const ms = eventTime(event);
-  const status = eventStatus(event, stopped);
+  const status = revised && event.name === "CANCELLED" ? "revised" : eventStatus(event, stopped);
   const tone = eventTone(status);
   const when = new Date(event.created_at);
   const stamp = when.toLocaleTimeString(undefined, { hour12: false }) + "." + String(when.getMilliseconds()).padStart(3, "0");
@@ -97,7 +108,7 @@ function EventLine({ event, max, firstFailure, stopped }: { event: RunEvent; max
     <details open={firstFailure || undefined}>
       <summary>
         <i className="dot" /><time title={formatDate(event.created_at)} dateTime={event.created_at}>{stamp}</time>
-        <span className="event-label">{eventLabel(event)}{(event.command || event.file) && <code>{event.command || event.file}</code>}</span>
+        <span className="event-label">{eventLabel(event, revised)}{(event.command || event.file) && <code>{event.command || event.file}</code>}</span>
         {ms != null && <span className="timing" title="Duration relative to the slowest recorded step">
           <span><i style={{ width: Math.max(1, 100 * ms / max) + "%" }} /></span>{duration(ms)}
         </span>}

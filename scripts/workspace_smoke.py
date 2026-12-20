@@ -398,6 +398,11 @@ def check_before_edits(api: int, deadline: float) -> None:
         },
     })
     call(api, endpoint, body=body, method="POST", expected=(409,))
+    original_run = initial["task"]["run_id"]
+    history = call(api, endpoint + "?recorded_run=" + original_run)
+    require(history["available"] and history["result"]["job_id"] in jobs, "Lost the earlier original test.")
+    require(not call(api, endpoint + "?recorded_run=" + str(uuid4()))["available"], "Result attributed to a different run.")
+    call(api, endpoint + "?recorded_run=" + original_run, body=body, method="POST", expected=(409,))
     check_task(api, issue, filename, old, new, deadline, directory=directory, original_job=jobs.pop())
 
 

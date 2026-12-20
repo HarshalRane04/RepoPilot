@@ -21,6 +21,7 @@ from app.services.auth import CurrentUser, get_current_user
 
 SECRET_KEY_PATTERN = re.compile(r"(?i)(api[_-]?key|authorization|client[_-]?secret|password|private[_-]?key|secret|session[_-]?secret|token)")
 SECRET_VALUE_PATTERNS = (
+    re.compile(r"(?:glpat-|sntry[a-z]_|ATAT)[A-Za-z0-9_.=+/\-]{8,}", re.IGNORECASE),
     re.compile(r"lin_api_[A-Za-z0-9_-]{8,}", re.IGNORECASE),
     re.compile(r"xox[baprs]-[A-Za-z0-9._-]{8,}", re.IGNORECASE),
     re.compile(r"xoxe(?:\.xox[bp]|-\d)?-[A-Za-z0-9._-]{8,}", re.IGNORECASE),

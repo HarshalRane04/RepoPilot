@@ -1,6 +1,7 @@
 """The API and each worker calculate the plan format once, when they start."""
 
 import json
+import re
 from hashlib import sha256
 from typing import Literal, Self, get_args
 
@@ -44,7 +45,7 @@ class ProposedChange(BaseModel):
 
     @model_validator(mode="after")
     def check_origin(self) -> Self:
-        if not valid_review_commands(self.commands()):
+        if not valid_review_commands([self.command, *self.additional_commands]):
             raise ValueError("Select up to three distinct checks. The pytest aliases run the same command.")
         if self.head_sha and self.checkout:
             raise ValueError("Choose either a committed range or a local checkout.")
@@ -54,19 +55,52 @@ class ProposedChange(BaseModel):
             raise ValueError("Untracked files must be distinct additions.")
         return self
 
-    def commands(self) -> list[ReviewCommand]:
+    def commands(self) -> list[str]:
         return [self.command, *self.additional_commands]
 
     def origin(self) -> dict:
         return self.model_dump(include=ORIGIN_FIELDS, exclude_defaults=True)
 
 
+class ConnectedChange(ProposedChange):
+    """The checkout submits only edits and SHA-256s of files it expects to replace."""
+
+    base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    before: dict[str, str] = Field(max_length=5)
+    changed_tests: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def check_source(self) -> Self:
+        if not self.head_sha and not self.checkout:
+            raise ValueError("Select a checkout or committed range for a connected review.")
+        if any(not re.fullmatch("[0-9a-f]{64}", digest) for digest in self.before.values()):
+            raise ValueError("Invalid base file digest.")
+        if self.changed_tests:
+            if self.command != "python -m pytest" or self.additional_commands or not self._tests():
+                raise ValueError("Select a modified or added Python test for the focused pytest check.")
+            if any(not f.path.endswith(".py") for f in self.files):
+                raise ValueError("Use a project check for changes outside Python.")
+        return self
+
+    def _tests(self) -> list[str]:
+        # Only literal repository paths, never user-supplied shell or pytest options.
+        return sorted(f.path for f in self.files if re.fullmatch(
+            r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*(?:test_[a-zA-Z0-9_]+|[a-zA-Z0-9_]+_test)\.py", f.path,
+        ))
+
+    def commands(self) -> list[str]:
+        if self.changed_tests:
+            return ["python -m pytest " + " ".join(self._tests())]
+        return super().commands()
+
+
 ORIGIN_FIELDS = {"head_sha", "excluded_changes", "checkout", "untracked_paths", "omitted_untracked", "omitted_manifests"}
 # Metadata outside the model contract, covered by the operator's approval.
-APPROVAL_FIELDS = ("source", "proposal", "execution_blocker", "execution_model", "working_directory", "submitted_via")
+APPROVAL_FIELDS = ("source", "proposal", "execution_blocker", "execution_model", "working_directory", "submitted_via", "coding_client", "agent_repair")
 PLAN_FORMAT = sha256(json.dumps({
     "schema": ImplementationPlan.model_json_schema(),
     "proposed_change": ProposedChange.model_json_schema(),
+    "connected_change": ConnectedChange.model_json_schema(),
     "approval": APPROVAL_FIELDS,
     "comparison": ["original", "tests", "before_edits"],
 }, sort_keys=True).encode()).hexdigest()

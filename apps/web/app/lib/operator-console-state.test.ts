@@ -153,6 +153,10 @@ test("live runtime statistics include only valid completed runs", () => {
     averageRuntimeLabel: "15m 0s",
     averageCost: 2
   });
+  const completed = run("cost", "2020-01-01T00:00:00Z", "2020-01-01T00:00:01Z", 0);
+  assert.equal(completedRunStatistics([completed]).averageCost, null);
+  assert.equal(completedRunStatistics([{ ...completed, cost_reported: true }]).averageCost, 0);
+  assert.equal(completedRunStatistics([{ ...completed, total_cost: 1, cost_reported: false }]).averageCost, null);
   assert.equal(completedRunStatistics([run("pending", "2020-01-01T00:00:00Z", null, 1)]).averageRuntimeLabel, "Unavailable");
 
   const model = evaluationEvidenceModel({

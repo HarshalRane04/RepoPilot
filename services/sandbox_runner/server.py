@@ -21,18 +21,19 @@ from uuid import UUID
 
 from repopilot_contracts import PolicyDecisionType
 from repopilot_policy_engine import PolicyEngine
+from repopilot_policy_engine.command_output import MAX_OUTPUT_BYTES, capture_output
 from repopilot_policy_engine.command_workspace import command_workspace
 
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_COMMAND_CHARS = 500
-MAX_OUTPUT_BYTES = 8_000
 MAX_TIMEOUT_SECONDS = 900
 WORKSPACE_ROOT = Path(os.getenv("REPOPILOT_SANDBOX_WORKSPACE_ROOT", "/tmp/repopilot-agent-workspaces"))
 SOCKET_PATH = Path(os.getenv("SANDBOX_RUNNER_SOCKET", "/run/repopilot-sandbox/runner.sock"))
 TOKEN = os.getenv("SANDBOX_RUNNER_TOKEN", "")
 EXECUTION_SLOTS = threading.BoundedSemaphore(max(1, min(int(os.getenv("SANDBOX_RUNNER_MAX_CONCURRENCY", "1")), 4)))
 SECRET_PATTERNS = (
+    re.compile(r"(?i)(?:glpat-|sntry[a-z]_|ATAT|lin_api_|xox[baprs]-|xoxe(?:\.xox[bp]|-\d)?-|github_pat_)[A-Za-z0-9_.=+/\-]{8,}"),
     re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer\s+)?)[^\s,;]+"),
     re.compile(r"(?i)((?:api[_-]?key|token|secret|password)\s*[:=]\s*)[^\s,;]+"),
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,})\b"),
@@ -155,7 +156,7 @@ def execute_request(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     if not args:
         return 400, blocked_result(command, started, "Command did not contain an executable.")
     try:
-        with command_workspace(workspace, working_directory) as (cwd, env):
+        with command_workspace(workspace, working_directory, command=command) as (cwd, env):
             return 200, run_process(
                 command=command,
                 args=args,
@@ -289,10 +290,7 @@ def blocked_result(command: str, started: float, reason: str) -> dict[str, Any]:
 
 
 def read_tail(handle: Any) -> str:
-    handle.flush()
-    size = handle.tell()
-    handle.seek(max(0, size - MAX_OUTPUT_BYTES))
-    return redact(handle.read(MAX_OUTPUT_BYTES).decode("utf-8", errors="ignore"))
+    return capture_output(handle, redact)
 
 
 def safe_environment() -> dict[str, str]:
