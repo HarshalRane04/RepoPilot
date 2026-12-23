@@ -12,7 +12,16 @@ updates:
       - "github-actions"
 
   - package-ecosystem: "pip"
-    directory: "/"
+    # Root requirements.txt includes the API and test requirements.
+    directories:
+      - "/"
+      - "/packages/evals"
+      - "/packages/shared_contracts"
+    groups:
+      python-minor-and-patch:
+        applies-to: "version-updates"
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     schedule:
       interval: "weekly"
       day: "monday"
@@ -23,7 +32,14 @@ updates:
       - "python"
 
   - package-ecosystem: "npm"
-    directory: "/apps/web"
+    directories:
+      - "/apps/web"
+      - "/integrations/mcp"
+    groups:
+      javascript-minor-and-patch:
+        applies-to: "version-updates"
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
     schedule:
       interval: "weekly"
       day: "monday"
@@ -34,7 +50,10 @@ updates:
       - "javascript"
 
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/apps/api"
+      - "/apps/web"
+      - "/services/sandbox_runner"
     schedule:
       interval: "weekly"
       day: "monday"

@@ -58,6 +58,7 @@ migration-verify:
 # Unit tests should behave the same before and after local setup. Mount only their
 # inputs. Never pass the running stack's .env, secrets, shared volumes or socket.
 API_TEST_INPUTS := apps/api/app apps/api/tests apps/web/app packages services/sandbox_runner scripts .github/workflows Makefile ruff.toml
+API_TEST_INPUTS += .github/dependabot.yml apps/api/Dockerfile apps/web/Dockerfile apps/web/package-lock.json integrations/mcp/package-lock.json
 API_TEST_RUN = docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
 	$(foreach item,$(API_TEST_INPUTS),-v "$(CURDIR)/$(item):/workspace/$(item):ro") \
 	-e HOME=/tmp -e RUFF_CACHE_DIR=/tmp/ruff-cache \
