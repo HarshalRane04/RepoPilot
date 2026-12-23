@@ -147,3 +147,26 @@ def test_release_hygiene_scanner_warns_for_duplicate_readme(tmp_path: Path) -> N
         and "Duplicate README" in finding.detail
         for finding in report.findings
     )
+
+
+def test_release_hygiene_rejects_connector_and_provider_tokens_without_echoing_them(tmp_path: Path) -> None:
+    write_required_ignore_files(tmp_path)
+    examples = {
+        "README.md": "sk-svcacct-",
+        "setup.sh": "sk-proj-",
+        "client.mjs": "sk-ant-api03-",
+        ".npmrc": "github_pat_",
+        "config.yml": "ghp_",
+        "example.ts": "xoxb-",
+        "settings.json": "lin_api_",
+    }
+    for name, prefix in examples.items():
+        tmp_path.joinpath(name).write_text(prefix + "a" * 48, encoding="utf-8")
+    tmp_path.joinpath("installation.pem").write_text("fixture", encoding="utf-8")
+
+    report = ReleaseHygieneScanner(root=tmp_path).scan()
+
+    assert {f.path for f in report.findings if f.check == "secret_content" and f.status == "failed"} == set(examples)
+    assert any(f.path == "installation.pem" and f.status == "failed" for f in report.findings)
+    assert "a" * 48 not in render_markdown(report)
+    assert "a" * 48 not in str(report.as_dict())

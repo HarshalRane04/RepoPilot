@@ -21,7 +21,7 @@ FORBIDDEN_NAMES = {
     "tsconfig.tsbuildinfo",
     "celerybeat-schedule",
 }
-FORBIDDEN_SUFFIXES = {".pyc", ".pyo"}
+FORBIDDEN_SUFFIXES = {".pyc", ".pyo", ".pem", ".key", ".p12", ".pfx"}
 FORBIDDEN_DIR_SUFFIXES = {".egg-info"}
 FORBIDDEN_SECRET_PATHS = {".secrets", "apps/api/.secrets"}
 LOCAL_RUNTIME_SECRET_PATHS = {".local", ".local/repopilot-secrets"}
@@ -68,6 +68,9 @@ REQUIRED_DOCKERIGNORE_PATTERNS = {
     "apps/api/celerybeat-schedule",
 }
 SECRET_CONTENT_PATTERNS = {
+    "model_provider_token": re.compile(r"sk-(?:proj|svcacct|ant-api[0-9]+)-[A-Za-z0-9_-]{24,}"),
+    "github_token": re.compile(r"(?:github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{36,})"),
+    "connector_token": re.compile(r"(?:xox[baprs]-[A-Za-z0-9-]{24,}|lin_api_[A-Za-z0-9]{28,})"),
     "openrouter_api_key": re.compile(r"sk-or-v1-[A-Za-z0-9]{16,}"),
     "github_oauth_secret": re.compile(r"github client secret\s*[:=]\s*[A-Za-z0-9]{20,}", re.IGNORECASE),
     "private_key_block": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----"),
@@ -76,6 +79,10 @@ SCAN_SUFFIXES = {
     ".env",
     ".example",
     ".json",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".sh",
     ".md",
     ".py",
     ".toml",
@@ -219,7 +226,7 @@ class ReleaseHygieneScanner:
                             check="secret_content",
                             status=status,
                             path=relative,
-                            detail=f"Secret-like content matched pattern {pattern_name}; value intentionally omitted.",
+                            detail=f"Possible credential matched {pattern_name}. The value is omitted.",
                         )
                     )
 
@@ -305,7 +312,7 @@ class ReleaseHygieneScanner:
     def should_scan_content(self, path: Path) -> bool:
         if path.stat().st_size > 500_000:
             return False
-        if path.name == ".env.example":
+        if path.name in {".env.example", ".npmrc", "Dockerfile", "Makefile"}:
             return True
         if path.suffix in SCAN_SUFFIXES:
             return True

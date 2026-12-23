@@ -2,6 +2,11 @@
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.npmrc
 .secrets/
 apps/api/.secrets/
 .local/
@@ -31,6 +36,7 @@ tmp/
 data/
 artifacts/
 .commandcode/
+/release-artifacts/
 celerybeat-schedule
 apps/api/celerybeat-schedule
 

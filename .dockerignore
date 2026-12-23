@@ -1,6 +1,11 @@
 .git
 .env
 .env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.npmrc
 .secrets
 apps/api/.secrets
 .local
@@ -23,6 +28,7 @@ celerybeat-schedule
 apps/api/celerybeat-schedule
 
 output
+release-artifacts
 tests/agent_flow
 tmp
 .venv
