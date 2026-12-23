@@ -132,7 +132,7 @@ def test_planning_honors_exact_file_scope_and_explicit_validation_command() -> N
 
     plan = PlanningService()._build_plan(
         issue=issue,
-        context_citations=["Docs/CODEBASE_AGENTIC_ENGINEERING_AUDIT_2026-07-11.md:1-5", "Docs/RUNBOOK.md:10-20"],
+        context_citations=["Docs/ARCHITECTURE.md:1-5", "Docs/RUNBOOK.md:10-20"],
     )
 
     assert plan.files_to_inspect == ["Docs/RUNBOOK.md"]
