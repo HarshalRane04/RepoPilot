@@ -1,91 +1,81 @@
 # RepoPilot
 
-[![CI](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml/badge.svg)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml) [![CodeQL](https://github.com/HarshalRane04/RepoPilot/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/codeql.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Check a change before you trust it.** RepoPilot is a self-hosted workspace for reviewing work from your editor, a coding agent or a GitHub pull request. On a trusted local project you can run the same check on the original, on a proposed patch and, when a test changed, on the original with just the new tests. Open the failure, inspect the exact diff and bring the reviewed edit back to Git.
+**Did the patch fix the bug, or did the tests just change?** RepoPilot is a self-hosted code review workspace. Bring an edit from Git or a coding agent, run the same check on separate copies of the code, and inspect the diff before you apply it. You can also review a GitHub pull request without checking out its branch.
 
-![RepoPilot showing a failed original test, a passing patch and the remaining review work](Docs/assets/readme/compare.jpg)
+[Run locally](#run-locally) · [Check your own edit](#check-your-own-edit) · [Connect an agent](#connect-an-agent) · [Review a GitHub PR](#review-a-github-pr) · [Docs](Docs/README.md)
 
-*A local example charged $5 when shipping should be free. A local MCP client proposed a one-line fix. The same four tests ran on both versions. FEE-50 is an example Linear reference.*
+![RepoPilot runs pytest three ways. The old suite passes, the new test fails on the old code, and all tests pass on the fix.](Docs/assets/readme/original-vs-patch.png)
 
-[Field tests on boltons, python-semver and RepoPilot](Docs/FIELD_TESTS.md) · [Reproduce a startup regression](Docs/VERIFICATION.md#repopilot-reviewed-its-own-startup-fix)
+**An order of exactly $50 should ship free.** The original tests covered $49 and $51. Both passed. Adding a $50 test exposed a $5 charge. Changing `>` to `>=` made all three pass. [Reproduce this example locally](Docs/DEMO_SCRIPT.md#reproduce-the-shipping-fee-example).
 
-## Start locally
+## Run locally
 
-From this checkout with Docker Compose v2, Git, Make and Python 3.10+ installed, run
+Install Docker with Compose v2, Git, Make and Python 3.10 or newer. The first build downloads images and packages. The built-in example needs no API key or GitHub account.
 
 ```sh
+git clone https://github.com/HarshalRane04/RepoPilot.git
+cd RepoPilot
 make start-local
 ```
 
-Open [RepoPilot](http://localhost:3001). Choose **New task → Try a sample → Create plan**. Inspect the proposed change to `pagination.py` and choose **Approve & run**. In **Checks**, choose **Run on original**. The sample exercises the real queue, worker, sandbox and database. Expect three failures on the original and seven passes on the patch.
+Open [localhost:3001](http://localhost:3001) and try the included pagination bug.
 
-A fresh local stack requires no API key or GitHub installation. Keep it on loopback. Local owner access assumes a trusted machine. Use **only code you trust**. Tests and package scripts can run code. [Setup, upgrade and troubleshooting](Docs/QUICKSTART.md) · [Security boundaries](Docs/SECURITY.md)
+1. Choose **New task → Try a sample → Create plan**. Check the proposed edit to `pagination.py` and the test command.
+2. Choose **Approve & run**. RepoPilot works on an isolated copy.
+3. Open **Checks → Run on original**. Expect three failures on the original and seven passes on the patch.
+4. Open **Changes**, inspect the diff, mark **Viewed file** and choose **Finish local review**. Download the patch if you want to keep it.
 
-## Start from the work you already have
+[Illustrated walkthrough](Docs/DEMO_SCRIPT.md) · [Setup and troubleshooting](Docs/QUICKSTART.md) · [Service readiness](http://localhost:8000/ready)
 
-| I have… | Start here |
-| --- | --- |
-| An edit in my working tree | Preview the Git selection below. Choose the working tree, staged files or a committed range. |
-| A failing test that I haven’t committed | Preview `--worktree --with-untracked tests/test_regression.py`. Attach a report, name the file to fix and use **Run original check**. |
-| A patch that still fails | In **Checks**, use **Fix this patch** or **Repair with agent**. Share only the selected lines and planned files. Review the whole correction before running it. |
-| A feature request for a coding agent | Use **Connect agent** for one task. Choose the brief, optional failure lines, planned files and whether the tool can return a proposal. Approval stays in RepoPilot. |
-| Several runs in flight | Open **Agents** to focus on a run or compare stages, current commands, blockers and elapsed time. Save the filter you use each morning. |
-| An existing GitHub pull request | Paste its URL into **New task**. Review files, check results and notes at a recorded revision. Refresh to see what needs another look. Compare a failing job with its base and [record what you reproduced](Docs/QUICKSTART.md#investigate-a-github-check). GitHub access stays read-only for this workflow. |
+Use `make down` to stop the stack and retain its data. Keep the default local owner workspace on loopback. Only run code you trust. Tests and package scripts can execute code.
 
-![The Agents workspace showing stage timings, current activity and the next action](Docs/assets/readme/agents.jpg)
+## Check your own edit
 
-### Check your own edit
-
-From the RepoPilot directory, replace `/path/to/project` with a trusted Git checkout or package folder.
+From the RepoPilot directory, preview a trusted Git checkout or a package inside one.
 
 ```sh
-python3 scripts/repopilot.py /path/to/project --projects
 python3 scripts/repopilot.py /path/to/project --review
 ```
 
-The preview lists files and suggested checks without uploading code. Mixed Python and JavaScript edits can run both suites. To choose an explicit order, repeat `--check`, for example `--check pytest --check "npm test"`. Review the selection before adding `--send` to import into the local API. Alternatively, save a private export outside the repository with `--output /path/to/new-file.json` and choose **Import code → Choose JSON export**. Importing a proposal never approves it.
+The preview lists the selected files and suggested checks. Inspect them for missing tests and private data. Add `--send` to import the proposal into your local workspace, then follow the printed link to review it. The import leaves your checkout untouched.
 
-Review the changed files, run the check and inspect the scan. Mark each inspected file **Viewed file** and choose **Finish local review**. **Bring back to Git** provides a preview command for a Git export. It accounts for edits already in your checkout. File updates require an explicit `--apply`.
+| What you want to check | Selection |
+| --- | --- |
+| Tracked working changes against `HEAD` | `--review` |
+| Only staged changes | `--staged` |
+| A branch against its common ancestor with main | `--base main --head my-branch` |
+| An edit plus a new, untracked test | `--review --with-untracked tests/test_regression.py` |
 
-[Checkout examples and limits](Docs/QUICKSTART.md#review-an-existing-git-change) · [Slack, Linear, GitHub, Codex, Claude Code, Cursor and VS Code](Docs/INTEGRATIONS.md)
+Choose **Run with changed tests** when the patch includes a regression test. If the original fails, inspect the assertion to confirm it matches the bug. After review, **Bring back to Git** previews the remaining changes. Writing them requires `--apply`. [Git workflow and limits](Docs/QUICKSTART.md#review-an-existing-git-change)
 
-### Reproduce a bug with a coding tool
+## Connect an agent
 
-1. Start with the failing code and test in one snapshot. Use **Only modify** followed by an exact repository-relative path and specify a check, for example `Only modify src/semver/version.py. Validate with python -m pytest.`
-2. Run the original check. If fixture setup fails, inspect the selected files and use **Try another snapshot** after importing a better selection.
-3. Open **Connect agent**. Choose a CLI, review which data to share, and use **Test connection and sign-in**. For a one-time proposal, opt in to the brief, files and proposal, then choose a model available in the CLI.
-4. Follow the session in **Agents**. Inspect the cumulative change and approve the check in RepoPilot. A passing check covers only the selected test scope. Use **Edit patch** to address a review finding, even after a green run.
+Open **Connect agent** on a task. Decide which files, instructions and failure lines the client can read, and whether it can propose a patch. A proposal still needs your approval. If a check fails, **Repair with agent** starts from the failed version and keeps the earlier attempt for comparison.
 
-See [report readers and agent permissions](Docs/INTEGRATIONS.md) and [review a checkout against a connected GitHub repository](Docs/GITHUB_APP_SETUP.md#review-a-checkout-on-an-indexed-repository).
+![The Agents comparison view shows five local tasks, with one blocked on a test, three awaiting review and one reviewed.](Docs/assets/readme/agent-runs.png)
 
-## Review an existing pull request
+**Agents → Compare** shows where each task stopped. Open a row to inspect the command, timings and output. The screenshot shows local examples. [Set up Codex, Claude Code, Cursor or VS Code](Docs/INTEGRATIONS.md#connect-a-coding-tool-to-a-task) · [Bring in a Slack message or Linear issue](Docs/INTEGRATIONS.md#bring-in-the-right-context)
 
-Choose **Reviews → Open GitHub PR**, paste a GitHub pull request URL and choose a file order. Try **Tests first** to see the new behavior, then inspect source and checks. View the full diff or move between sections with `[` and `]`. Search by text to narrow a large change. Add private notes to either side of a line. RepoPilot tries to recover missing text from GitHub’s full diff at the same revision. Review any remaining gaps and masked lines on GitHub.
+## Review a GitHub PR
 
-If a check fails, open **Checks → Compare with base**. Inspect both dates and the failed step when available. **Draft task** carries the evidence into a trusted snapshot of the PR head. You can [read the commit from a local clone](Docs/QUICKSTART.md#investigate-a-github-check) while keeping your current branch and edits.
+Choose **Reviews → Open GitHub PR** and paste a pull request URL. Start with the tests or source, leave private line notes and mark files as viewed. Refresh after a push to see what needs another look. For a failed job, **Checks → Compare with base** helps you see whether the same check was already failing.
 
-Open **Shortcuts** in the sidebar to review the key bindings or turn single-key shortcuts off.
+![RepoPilot reviewing the Python changes in Flask PR 6168, with source files first and a separate lockfile indicator.](Docs/assets/readme/pull-request.png)
 
-![Flask review with a recovered lockfile diff and notes on both sides of the test change](Docs/assets/readme/review.jpg)
+This [public Flask PR](https://github.com/pallets/flask/pull/6168) was opened read-only. RepoPilot records the revision and flags missing or masked patches for review on GitHub. Opening a PR does not run its code or post your notes. [Investigate a failing check](Docs/QUICKSTART.md#investigate-a-github-check)
 
 ## What runs where
 
-- The built-in planner can apply an exact replacement or replay supplied edits. Free-form requests can identify candidate files and require a concrete change. Configure a supported model for generated edits, or keep using your existing coding tool.
-- Local imports support 200 text files, 100 KB each, 650 KB total and up to five changed files per proposal. The isolated runner includes Python and Node tooling and has no network for dependency downloads. A green result covers the selected files and commands.
-- Local reviews stay local. Publishing a draft to GitHub requires a configured installation, write mode, a reviewed patch and a separate confirmation. RepoPilot never merges for you.
-- Provider-backed planning, GitHub requests and optional private report reads have separate data boundaries. Review [integrations](Docs/INTEGRATIONS.md) before connecting accounts.
+- **Local workspace** — Docker runs the web app, API, worker, scheduler, database, queue and offline test runner. The built-in planner can replay edits or apply an exact replacement. Generating a new fix requires a connected coding tool or a configured model.
+- **Project scope** — Select up to 200 text files, 100 KB per file and 650 KB total. A proposal can change up to five files. The Python and Node runner cannot download missing dependencies. A passing check covers only the selected code and command.
+- **External access** — GitHub, report readers and model providers receive data when you use those connections. GitHub writes start disabled. Publishing a draft requires an installation, a reviewed change and separate confirmation. You decide what to merge.
 
-## Develop and verify
+[Security model](Docs/SECURITY.md) · [Integration permissions](Docs/INTEGRATIONS.md) · [Live and simulated field tests](Docs/FIELD_TESTS.md)
 
-```sh
-make dev
-make api-lint api-test
-make web-typecheck web-test web-build
-make connector-test
-```
+## Contribute
 
-For a disposable installation use `make workspace-smoke` and `make connector-smoke` after starting the services and installing the connector dependencies. They create synthetic work and execute isolated checks. `make down` stops the stack and retains named volumes.
+Use `make dev` for hot reload. See [Contributing](CONTRIBUTING.md) for tests and setup, [Architecture](Docs/ARCHITECTURE.md) for how a task runs, and [Developer research](Docs/DEVELOPER_RESEARCH.md) for the problems behind the design.
 
-[Verification results](Docs/VERIFICATION.md) · [Documentation](Docs/README.md) · [Developer research and product decisions](Docs/DEVELOPER_RESEARCH.md) · [Linear analysis](Docs/LINEAR_AND_CONNECTORS.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Documentation](Docs/README.md) · [Roadmap](Docs/ROADMAP.md) · [Report a security issue](SECURITY.md) · [MIT license](LICENSE)

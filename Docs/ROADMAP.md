@@ -1,6 +1,6 @@
 # RepoPilot roadmap
 
-20 December 2026 · Local development branch · No release tag
+The roadmap describes the source checkout. Published releases may differ.
 
 ## Available from this checkout
 

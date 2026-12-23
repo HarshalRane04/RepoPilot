@@ -25,7 +25,7 @@ RepoPilot v1.0 is release-ready only when local controls, credentialed GitHub pr
 - Executed scanner evidence is generated with `make security-scanner-snapshot-strict`; the local report at `Docs/release-artifacts/security-scanner-snapshot.md` must show passing Semgrep, pinned-transitive `pip-audit`, `npm audit`, and CodeQL evidence matching the clean source revision, plus the scanned source fingerprint.
 - Non-local releases set `REPOPILOT_RELEASE_SOURCE_FINGERPRINT` to that strict scanner fingerprint so readiness cannot accept evidence from different source bytes.
 - Source-boundary hygiene report is generated with `make release-hygiene`; the local report is generated at `Docs/release-artifacts/source-boundary-hygiene.md`.
-- Release GIF evidence is generated with `make release-gifs`; the local manifest is generated at `Docs/release-artifacts/release-gifs.md`.
+- Verify the [walkthrough](DEMO_SCRIPT.md) on the candidate build. To illustrate the flow, `make release-gifs` uses FFmpeg to assemble the checked-in screenshots under `Docs/assets/walkthrough/` and writes the GIF and manifest to the ignored `Docs/release-artifacts/` directory. Record the actual test run separately.
 - Deployment validation report is generated with `make deployment-validate`; the local report is generated at `Docs/release-artifacts/deployment-validation.md`.
 - Local runtime deployment smoke report is generated with `make deployment-smoke`; the local report is generated at `Docs/release-artifacts/deployment-runtime-smoke.md`.
 - Release workflow evidence uploads include deterministic eval, source-boundary, credential-smoke, executed scanner, and deployment-validation artifacts before image builds.

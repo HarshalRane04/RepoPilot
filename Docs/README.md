@@ -12,6 +12,6 @@
 | Contribute or evaluate a model | [Contributing](../CONTRIBUTING.md), [evaluations](EVALS.md) and [model testing](MODEL_TESTING.md) |
 | Assess a release | [Release checklist](RELEASE_CHECKLIST.md), [notes](RELEASE_NOTES.md) and [roadmap](ROADMAP.md) |
 
-Dated audits, earlier release notes and decisions in [ADRs](ADRs/) describe specific revisions. For the behavior in this checkout start with the current guides above.
+The [original platform decision](ADRs/0001-local-platform-stack.md) explains why RepoPilot uses a local Docker stack. For current behavior, start with the guides above.
 
 Generated reports belong in the ignored `Docs/eval-reports/` and `Docs/release-artifacts/` directories. Review them for source code, private URLs and identifying information before sharing.

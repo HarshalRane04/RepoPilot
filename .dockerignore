@@ -16,6 +16,7 @@ integrations/mcp/node_modules
 apps/web/.next
 node_modules
 Docs
+Images
 .commandcode
 page-*.png
 celerybeat-schedule

@@ -72,7 +72,7 @@ On this branch `b195149` counted the readiness entries it received. A response f
 | Same helper with only the test changes from `0281bf0` | 1 failed, 2 passed. The expected error was never raised. |
 | Corrected helper and tests from `0281bf0` | 3 passed |
 
-![The three recorded outcomes, both commits and the scope warning](assets/readme/readiness.jpg)
+![The three recorded outcomes, both commits and the scope warning](assets/walkthrough/startup-regression.jpg)
 
 To reproduce from a checkout with those two commits, first preview the selection.
 

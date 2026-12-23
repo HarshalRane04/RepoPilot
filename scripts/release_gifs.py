@@ -4,7 +4,6 @@ import argparse
 import json
 import shutil
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -23,26 +22,10 @@ class ReleaseGifFlow:
 
 FLOWS = (
     ReleaseGifFlow(
-        name="operator-console-plan-to-pr-flow",
-        title="Plan To PR Evidence Flow",
-        proof="Local operator journey through plan review, agent runs, run trace, and draft PR evidence surfaces.",
-        inputs=(
-            "operator-console-plan-review-2026-06-01.png",
-            "operator-console-agent-runs-2026-06-01.png",
-            "operator-console-run-trace-2026-06-01.png",
-            "operator-console-pull-requests-2026-06-01.png",
-        ),
-    ),
-    ReleaseGifFlow(
-        name="operator-console-governance-flow",
-        title="Governance Evidence Flow",
-        proof="Local operator journey through security findings, evaluation metrics, readiness settings, and dashboard overview.",
-        inputs=(
-            "operator-console-security-2026-06-01.png",
-            "operator-console-evaluations-2026-06-01.png",
-            "operator-console-settings-2026-06-01.png",
-            "operator-console-desktop-2026-06-01.png",
-        ),
+        name="pagination-walkthrough",
+        title="From plan to local review",
+        proof="Pagination example with an approved edit, original and patch checks, and the reviewed diff.",
+        inputs=("plan.png", "checks.png", "finished.png"),
     ),
 )
 
@@ -93,7 +76,7 @@ class ReleaseGifBuilder:
             GifArtifact(
                 flow=flow,
                 output_path=self.artifact_dir / flow.output_name(self.stamp),
-                input_paths=tuple(self.artifact_dir / item for item in flow.inputs),
+                input_paths=tuple(self.root / "Docs/assets/walkthrough" / item for item in flow.inputs),
             )
             for flow in FLOWS
         ]
@@ -122,50 +105,33 @@ class ReleaseGifBuilder:
         return artifacts
 
     def build_artifact(self, artifact: GifArtifact, *, ffmpeg_path: str) -> None:
-        with tempfile.TemporaryDirectory(prefix="repopilot-release-gif-") as tmpdir:
-            frame_list = Path(tmpdir) / "frames.txt"
-            frame_list.write_text(self.render_concat_file(artifact.input_paths), encoding="utf-8")
-            filter_spec = (
-                f"fps=2,scale={self.width}:-1:flags=lanczos,"
-                "split[s0][s1];[s0]palettegen=max_colors=128[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+        # Keep the entire viewport of each capture, even when their sizes differ.
+        width, height = self.width, round(self.width * 0.71)
+        command = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error"]
+        filters = []
+        for index, path in enumerate(artifact.input_paths):
+            command.extend(["-loop", "1", "-framerate", "5", "-t", str(self.frame_duration_seconds), "-i", str(path)])
+            filters.append(
+                f"[{index}:v]scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x181818,setsar=1[screen{index}]"
             )
-            subprocess.run(
-                [
-                    ffmpeg_path,
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(frame_list),
-                    "-vf",
-                    filter_spec,
-                    str(artifact.output_path),
-                ],
-                check=True,
-            )
-
-    def render_concat_file(self, input_paths: tuple[Path, ...]) -> str:
-        lines: list[str] = []
-        for input_path in input_paths:
-            lines.append(f"file '{input_path.as_posix()}'")
-            lines.append(f"duration {self.frame_duration_seconds:.3f}")
-        lines.append(f"file '{input_paths[-1].as_posix()}'")
-        return "\n".join(lines) + "\n"
+        screens = "".join(f"[screen{index}]" for index in range(len(filters)))
+        filters.append(
+            f"{screens}concat=n={len(filters)}:v=1:a=0,split[s0][s1];"
+            "[s0]palettegen[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+        )
+        command.extend(["-filter_complex", ";".join(filters), "-loop", "0", str(artifact.output_path)])
+        subprocess.run(command, check=True)
 
 
 def render_markdown(*, artifacts: list[GifArtifact], root: Path, stamp: str, dry_run: bool) -> str:
     status = "planned" if dry_run else "generated"
     lines = [
-        "# RepoPilot Release GIF Evidence",
+        "# RepoPilot Walkthrough GIF",
         "",
         f"- Stamp: `{stamp}`",
         f"- Status: `{status}`",
-        "- Scope: local operator-console visual-flow evidence only; this does not prove credentialed GitHub writes or live model quality.",
+        "- Scope: illustration from the local walkthrough. Verify release behavior separately.",
         "",
         "| Artifact | Proof | Inputs |",
         "|---|---|---|",
@@ -182,7 +148,7 @@ def write_outputs(*, artifacts: list[GifArtifact], root: Path, stamp: str, dry_r
     payload = {
         "stamp": stamp,
         "status": "planned" if dry_run else "generated",
-        "scope": "local operator-console visual-flow evidence only",
+        "scope": "illustration from the local walkthrough",
         "artifacts": [artifact.as_dict(root) for artifact in artifacts],
     }
     if json_out:
@@ -194,7 +160,7 @@ def write_outputs(*, artifacts: list[GifArtifact], root: Path, stamp: str, dry_r
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Build RepoPilot release GIF evidence from captured operator-console screenshots.")
+    parser = argparse.ArgumentParser(description="Build the local review GIF from the walkthrough screenshots.")
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--artifact-dir", type=Path, default=Path("Docs/release-artifacts"))
     parser.add_argument("--stamp", default=date.today().isoformat())
