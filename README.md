@@ -52,11 +52,15 @@ Choose **Run with changed tests** when the patch includes a regression test. If 
 
 ## Connect an agent
 
-Open **Connect agent** on a task. Decide which files, instructions and failure lines the client can read, and whether it can propose a patch. A proposal still needs your approval. If a check fails, **Repair with agent** starts from the failed version and keeps the earlier attempt for comparison.
+Use Node.js 22.18+ and npm for the optional [MCP connector](Docs/INTEGRATIONS.md#connect-a-coding-tool-to-a-task). It works with coding tools such as Codex and Claude Code.
+
+1. Install it from the RepoPilot root with `npm ci --ignore-scripts --prefix integrations/mcp`.
+2. Open **Connect agent** on a task. Choose the files and failure lines to share, and whether the client may propose a patch. Follow the setup instructions for your client.
+3. Inspect the proposal before approving a run. If a check fails, **Repair with agent** starts from the failed version and preserves the earlier attempt.
 
 ![The Agents comparison view shows five local tasks, with one blocked on a test, three awaiting review and one reviewed.](Docs/assets/readme/agent-runs.png)
 
-**Agents → Compare** shows where each task stopped. Open a row to inspect the command, timings and output. The screenshot shows local examples. [Set up Codex, Claude Code, Cursor or VS Code](Docs/INTEGRATIONS.md#connect-a-coding-tool-to-a-task) · [Bring in a Slack message or Linear issue](Docs/INTEGRATIONS.md#bring-in-the-right-context)
+**Agents → Compare** shows where each task stopped. Open a row to inspect the command, timings and output. These five runs use local examples. You can also [attach a report from Slack or Linear](Docs/INTEGRATIONS.md#bring-in-the-right-context).
 
 ## Review a GitHub PR
 
