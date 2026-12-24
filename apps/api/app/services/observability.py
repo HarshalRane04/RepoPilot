@@ -84,12 +84,12 @@ class ObservabilityService:
             "pull_requests": [
                 {
                     "id": str(pr.id),
-                    "number": pr.pr_number,
+                    "number": abs(pr.pr_number),
                     "url": pr.url,
-                    "pr_mode": pr_modes.get(str(pr.id), pr_modes.get(str(pr.pr_number), "local_record")),
-                    "is_local_record": pr_modes.get(str(pr.id), pr_modes.get(str(pr.pr_number), "local_record")) == "local_record",
+                    "pr_mode": pr_modes.get(str(pr.id), pr_modes.get(str(abs(pr.pr_number)), "local_record")),
+                    "is_local_record": pr_modes.get(str(pr.id), pr_modes.get(str(abs(pr.pr_number)), "local_record")) == "local_record",
                     "github_url": pr.url
-                    if pr_modes.get(str(pr.id), pr_modes.get(str(pr.pr_number), "local_record")) == "real_github"
+                    if pr_modes.get(str(pr.id), pr_modes.get(str(abs(pr.pr_number)), "local_record")) == "real_github"
                     and pr.url.startswith(("https://", "http://"))
                     else None,
                     "status": pr.status,

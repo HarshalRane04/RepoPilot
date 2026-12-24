@@ -1,219 +1,85 @@
 # RepoPilot
 
-[![CI](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml/badge.svg)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB.svg)](apps/api/Dockerfile)
-[![Node.js 22](https://img.shields.io/badge/Node.js-22-339933.svg)](apps/web/Dockerfile)
+[![CI](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml) [![CodeQL](https://github.com/HarshalRane04/RepoPilot/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/codeql.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Brief Description
+**Did the patch fix the bug, or did the tests just change?** RepoPilot is a self-hosted code review workspace. Bring an edit from Git or a coding agent, run the same check on separate copies of the code, and inspect the diff before you apply it. You can also review a GitHub pull request without checking out its branch.
 
-RepoPilot is a self-hosted control plane for running AI-assisted software-engineering work against GitHub repositories without giving models unrestricted access. It turns an issue into an auditable workflow: repository context, a human-reviewed plan, isolated implementation, validation and security evidence, and a gated draft pull request.
+[Run locally](#run-locally) · [Check your own edit](#check-your-own-edit) · [Connect an agent](#connect-an-agent) · [Review a GitHub PR](#review-a-github-pr) · [Docs](Docs/README.md)
 
-The operator console shows what a run is doing, why it is blocked, which tools the agent invoked, which checks passed, and what action is safe next. FastAPI and Celery orchestrate the workflow, PostgreSQL with pgvector stores state and evidence, and the sandbox runner executes allowlisted commands inside isolated workspaces.
+![RepoPilot runs pytest three ways. The old suite passes, the new test fails on the old code, and all tests pass on the fix.](Docs/assets/readme/original-vs-patch.png)
 
-![RepoPilot operator console showing an active run, approval state, validation results, and the next safe action](Docs/assets/readme/repopilot-overview-ui.png)
+**An order of exactly $50 should ship free.** The original tests covered $49 and $51. Both passed. Adding a $50 test exposed a $5 charge. Changing `>` to `>=` made all three pass. [Reproduce this example locally](Docs/DEMO_SCRIPT.md#reproduce-the-shipping-fee-example).
 
-_The overview keeps the current task, lifecycle stage, trust gates, and next safe action in one review surface._
+## Run locally
 
-## What RepoPilot Does
+Install Docker with Compose v2, Git, Make and Python 3.10 or newer. The first build downloads images and packages. The built-in example needs no API key or GitHub account.
 
-1. Connects a GitHub repository or receives a supported issue event.
-2. Retrieves bounded repository context and creates an implementation plan with source citations.
-3. Pauses for a human to approve, reject, or revise the plan.
-4. Runs approved implementation work through typed tools in an isolated workspace.
-5. Records the patch, tool calls, tests, security checks, artifacts, and model metadata as reviewable evidence.
-6. Opens a draft pull request only when repository authorization and required trust gates pass.
-
-## Features
-
-- **Operator console:** manage repositories, tasks, plans, runs, pull requests, security findings, evaluations, audit records, and runtime settings.
-- **Human approval gates:** require approved plans before implementation or GitHub write operations.
-- **Agent tool boundary:** route model actions through typed, permissioned, audited tools instead of arbitrary functions or shell access.
-- **Repository context:** acquire repositories safely, index source, and retrieve bounded lexical/vector context with citations.
-- **Isolated execution:** run allowlisted commands in authenticated, network-disabled sandbox workspaces with resource limits.
-- **Evidence-based review:** bind validation and security evidence to the current patch before a run can advance.
-- **GitHub integration:** support OAuth, GitHub App installations, signed webhooks, repository sync, CI evidence, and gated draft pull requests.
-- **Provider-aware model routing:** validate models dynamically and bind encrypted API keys to the selected provider.
-- **Auditability:** record state transitions, tool calls, artifacts, model traces, validation results, security findings, and pull-request actions.
-- **Evaluation and release tooling:** provide fixture-backed evals, readiness checks, source-boundary scans, deployment validation, and security posture reports.
-
-## Architecture
-
-| Component | Technology | Responsibility |
-| --- | --- | --- |
-| Operator console | Next.js 16, React 19, TypeScript | Human review, configuration, evidence inspection, and workflow control |
-| API | FastAPI, Pydantic, SQLAlchemy | Authentication, orchestration, policy enforcement, contracts, and GitHub/model integration |
-| Database | PostgreSQL 16, pgvector, Alembic | Durable workflow state, audit records, artifacts, and repository embeddings |
-| Queue | Redis, Celery | Asynchronous ingestion, implementation, validation, and reconciliation |
-| Sandbox | Isolated Python service and Docker runtime | Authenticated, allowlisted, resource-bounded command execution |
-| Integrations | GitHub App/OAuth and provider adapters | Repository events, draft pull requests, model calls, and CI evidence |
-
-Runtime code lives in `apps/api`, `apps/web`, `packages`, and `services/sandbox_runner`. See [Architecture](Docs/ARCHITECTURE.md) for component boundaries and [Security](Docs/SECURITY.md) for the threat model.
-
-## Installation
-
-### Prerequisites
-
-- Docker Desktop or a compatible Docker Engine with Compose
-- Git
-- GNU Make
-- A POSIX-compatible shell
-- Optional for host-side tooling: Python 3.12, Node.js 22, `uv`, `curl`, and `jq`
-
-### Local installation
-
-```bash
+```sh
 git clone https://github.com/HarshalRane04/RepoPilot.git
 cd RepoPilot
 make start-local
 ```
 
-`make start-local` creates local-safe configuration, builds and starts the Compose stack, and applies database migrations.
+Open [localhost:3001](http://localhost:3001) and try the included pagination bug.
 
-Open:
+1. Choose **New task → Try a sample → Create plan**. Check the proposed edit to `pagination.py` and the test command.
+2. Choose **Approve & run**. RepoPilot works on an isolated copy.
+3. Open **Checks → Run on original**. Expect three failures on the original and seven passes on the patch.
+4. Open **Changes**, inspect the diff, mark **Viewed file** and choose **Finish local review**. Download the patch if you want to keep it.
 
-- Operator console: [http://localhost:3001](http://localhost:3001)
-- API health: [http://localhost:8000/health](http://localhost:8000/health)
-- API readiness: [http://localhost:8000/ready](http://localhost:8000/ready)
-- OpenAPI documentation: [http://localhost:8000/docs](http://localhost:8000/docs)
+[Illustrated walkthrough](Docs/DEMO_SCRIPT.md) · [Setup and troubleshooting](Docs/QUICKSTART.md) · [Service readiness](http://localhost:8000/ready)
 
-For a step-by-step setup, published-container instructions, and credentialed smoke-test order, see the [Self-Hosted Quickstart](Docs/QUICKSTART.md).
+Use `make down` to stop the stack and retain its data. Keep the default local owner workspace on loopback. Only run code you trust. Tests and package scripts can execute code.
 
-### Configuration
+## Check your own edit
 
-The generated `.env` file contains local service wiring only and is excluded from Git. Save GitHub and model-provider credentials through **Settings** in the operator console or through the encrypted runtime-secret helper:
+From the RepoPilot directory, preview a trusted Git checkout or a package inside one.
 
-```bash
-make configure-runtime-secrets
+```sh
+python3 scripts/repopilot.py /path/to/project --review
 ```
 
-Important defaults:
+The preview lists the selected files and suggested checks. Inspect them for missing tests and private data. Add `--send` to import the proposal into your local workspace, then follow the printed link to review it. The import leaves your checkout untouched.
 
-- `GITHUB_WRITES_ENABLED=false`
-- `ALLOW_MODEL_FALLBACK=false` outside local development
-- `EMBEDDING_SOURCE_TRANSFER_ENABLED=false`
-- runtime secrets stored under the ignored `.local/repopilot-secrets/` directory
-
-Use an external secret manager and `REPOPILOT_RELEASE_PROFILE=production` for non-local deployments. Never commit `.env`, provider keys, GitHub private keys, session secrets, or runtime-secret stores.
-
-## Usage
-
-### Operator workflow
-
-1. Configure a model provider and GitHub integration in **Settings**.
-2. Connect or select a repository.
-3. Create a task from the operator console or ingest a supported GitHub issue event.
-4. Review the generated plan and approve, reject, or request a revision.
-5. Start the approved run.
-6. Inspect tool calls, patch provenance, validation output, security findings, and CI evidence.
-7. Create a draft pull request only after required gates pass.
-
-The intended lifecycle is:
-
-```text
-issue
-  -> triage
-  -> retrieve context
-  -> generate plan
-  -> human approval
-  -> isolated implementation
-  -> validation
-  -> security review
-  -> draft pull request
-```
-
-### Common commands
-
-| Command | Purpose |
+| What you want to check | Selection |
 | --- | --- |
-| `make start-local` | Initialize and start the local stack |
-| `make logs` | Follow Compose service logs |
-| `make down` | Stop the local stack |
-| `make migrate` | Apply database migrations |
-| `make api-test` | Run the API test suite |
-| `make api-lint` | Run Ruff across Python source and tests |
-| `pnpm -C apps/web test` | Run frontend regression tests |
-| `pnpm -C apps/web typecheck` | Run TypeScript validation |
-| `make web-build` | Build the production web image |
-| `make readiness-snapshot` | Generate a redacted readiness report |
-| `make deployment-validate` | Validate deployment topology and documentation |
-| `make release-verify` | Run the strict credentialed release gate |
+| Tracked working changes against `HEAD` | `--review` |
+| Only staged changes | `--staged` |
+| A branch against its common ancestor with main | `--base main --head my-branch` |
+| An edit plus a new, untracked test | `--review --with-untracked tests/test_regression.py` |
 
-## Screenshots
+Choose **Run with changed tests** when the patch includes a regression test. If the original fails, inspect the assertion to confirm it matches the bug. After review, **Bring back to Git** previews the remaining changes. Writing them requires `--apply`. [Git workflow and limits](Docs/QUICKSTART.md#review-an-existing-git-change)
 
-### Agent Run Timeline
+## Connect an agent
 
-![RepoPilot agent run timeline showing execution steps, risk, runtime, cost, and pull-request context](Docs/assets/readme/repopilot-run-trace-ui.png)
+Use Node.js 22.18+ and npm for the optional [MCP connector](Docs/INTEGRATIONS.md#connect-a-coding-tool-to-a-task). It works with coding tools such as Codex and Claude Code.
 
-_Every orchestration, tool, implementation, validation, security, and pull-request step is recorded in order with its outcome._
+1. Install it from the RepoPilot root with `npm ci --ignore-scripts --prefix integrations/mcp`.
+2. Open **Connect agent** on a task. Choose the files and failure lines to share, and whether the client may propose a patch. Follow the setup instructions for your client.
+3. Inspect the proposal before approving a run. If a check fails, **Repair with agent** starts from the failed version and preserves the earlier attempt.
 
-### Security Review
+![The Agents comparison view shows five local tasks, with one blocked on a test, three awaiting review and one reviewed.](Docs/assets/readme/agent-runs.png)
 
-![RepoPilot security workspace showing scanner results and enforced workflow policies](Docs/assets/readme/repopilot-security-ui.png)
+**Agents → Compare** shows where each task stopped. Open a row to inspect the command, timings and output. These five runs use local examples. You can also [attach a report from Slack or Linear](Docs/INTEGRATIONS.md#bring-in-the-right-context).
 
-_The security workspace combines workflow findings with approval requirements, secret-reading protection, and the disabled auto-merge policy._
+## Review a GitHub PR
 
-## Safety Model
+Choose **Reviews → Open GitHub PR** and paste a pull request URL. Start with the tests or source, leave private line notes and mark files as viewed. Refresh after a push to see what needs another look. For a failed job, **Checks → Compare with base** helps you see whether the same check was already failing.
 
-RepoPilot is designed around the following invariants:
+![RepoPilot reviewing the Python changes in Flask PR 6168, with source files first and a separate lockfile indicator.](Docs/assets/readme/pull-request.png)
 
-- No autonomous merges.
-- No implementation before human plan approval.
-- No unrestricted shell or arbitrary function access for models.
-- No generated code applied outside isolated run workspaces.
-- No GitHub writes without credentials, explicit write mode, authorization, validation evidence, and security gates.
-- No implicit repository-source transfer to embedding providers.
-- Every privileged action is attributable through audit and trace records.
+This [public Flask PR](https://github.com/pallets/flask/pull/6168) was opened read-only. RepoPilot records the revision and flags missing or masked patches for review on GitHub. Opening a PR does not run its code or post your notes. [Investigate a failing check](Docs/QUICKSTART.md#investigate-a-github-check)
 
-Review [Docs/SECURITY.md](Docs/SECURITY.md) before enabling live providers or GitHub writes.
+## What runs where
 
-## Validation
+- **Local workspace** — Docker runs the web app, API, worker, scheduler, database, queue and offline test runner. The built-in planner can replay edits or apply an exact replacement. Generating a new fix requires a connected coding tool or a configured model.
+- **Project scope** — Select up to 200 text files, 100 KB per file and 650 KB total. A proposal can change up to five files. The Python and Node runner cannot download missing dependencies. A passing check covers only the selected code and command.
+- **External access** — GitHub, report readers and model providers receive data when you use those connections. GitHub writes start disabled. Publishing a draft requires an installation, a reviewed change and separate confirmation. You decide what to merge.
 
-Run the local validation set before opening a pull request:
+[Security model](Docs/SECURITY.md) · [Integration permissions](Docs/INTEGRATIONS.md) · [Live and simulated field tests](Docs/FIELD_TESTS.md)
 
-```bash
-docker compose config --quiet
-make api-test
-make api-lint
-pnpm -C apps/web test
-pnpm -C apps/web typecheck
-python3 scripts/ui_truth_guard.py
-python3 scripts/deployment_validate.py
-python3 scripts/release_hygiene.py --allow-warnings
-make web-build
-make sandbox-image
-```
+## Contribute
 
-Credentialed release environments should also run:
+Use `make dev` for hot reload. See [Contributing](CONTRIBUTING.md) for tests and setup, [Architecture](Docs/ARCHITECTURE.md) for how a task runs, and [Developer research](Docs/DEVELOPER_RESEARCH.md) for the problems behind the design.
 
-```bash
-make release-verify
-```
-
-## Documentation
-
-- [Documentation index](Docs/README.md)
-- [Self-hosted quickstart](Docs/QUICKSTART.md)
-- [Architecture](Docs/ARCHITECTURE.md)
-- [GitHub App setup](Docs/GITHUB_APP_SETUP.md)
-- [Model testing](Docs/MODEL_TESTING.md)
-- [Runbook](Docs/RUNBOOK.md)
-- [Deployment guide](Docs/DEPLOYMENT_GUIDE.md)
-- [Roadmap](Docs/ROADMAP.md)
-- [Release checklist](Docs/RELEASE_CHECKLIST.md)
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before submitting changes.
-
-Contributions must:
-
-1. Keep behavior changes scoped and documented.
-2. Add or update regression tests.
-3. Preserve human approval, policy, sandbox, and audit boundaries.
-4. Avoid committing secrets, generated artifacts, or local runtime state.
-5. Pass the validation commands above.
-
-## License
-
-RepoPilot is available under the [MIT License](LICENSE).
+[Documentation](Docs/README.md) · [Roadmap](Docs/ROADMAP.md) · [Report a security issue](SECURITY.md) · [MIT license](LICENSE)

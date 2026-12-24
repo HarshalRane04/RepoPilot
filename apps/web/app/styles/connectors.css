@@ -1,0 +1,133 @@
+.composer-title { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+.composer-title .source-trigger { color: var(--quiet); min-height: 28px; font-size: 12.5px; padding: 3px 6px; }
+.composer-title .source-trigger:hover { color: var(--ink); }
+.draft-source { display: flex; gap: 3px; align-items: center; width: fit-content; max-width: 100%;
+  padding: 1px 2px 1px 8px; border: 1px solid var(--line); border-radius: var(--r); background: var(--well); margin: 0 0 10px 3px; }
+.draft-source .icon-btn { height: 24px; width: 24px; min-height: 24px; }
+.source-link { min-width: 0; max-width: 100%; gap: 6px; }
+.source-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.source-dialog { width: min(540px, 100% - 22px); }
+.source-dialog .dialog-body { gap: 13px; }
+.source-form { display: grid; gap: 13px; }
+.source-form input { min-width: 0; }
+.source-dialog .use-title { align-items: start; }
+.use-title input { margin-top: 4px; }
+.use-title > span { overflow-wrap: anywhere; }
+.report-identity { background: var(--well); padding: 6px 7px 6px 12px; border-radius: 8px; }
+.report-identity .source-link { color: var(--ink); max-width: calc(100% - 108px); }
+.related-list { display: grid; gap: 4px; }
+.related-list a { display: flex; gap: 8px; align-items: center; border-radius: 6px; font-size: 13px; padding: 5px 0; }
+.related-list a > span, .related-list a > small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.related-list a > small { margin-left: auto; }
+.related-list a code { flex-shrink: 0; }
+.related-list a:hover { background: var(--hover); }
+.connectors { max-width: 1120px; }
+.connector-group { margin-bottom: 36px; }
+.connector-group > h2 { margin-bottom: 5px; }
+.connector-group > p { margin-bottom: 9px; }
+.connector-group p { font-size: 13px; color: var(--quiet); }
+.connector-group > .notice { margin-top: 14px; }
+.connector { display: grid; grid-template-columns: 42px 1fr auto; gap: 14px; padding-block: 18px; align-items: center; }
+.connector + .connector { border-top: 1px solid var(--line); }
+.connector .text-link { margin-top: 5px; }
+.connector h3 { flex-wrap: wrap; margin-bottom: 4px; font-size: 15px; }
+.connector-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 11px; color: var(--ink);
+  border: 1px solid var(--line); background: var(--panel); }
+@media (max-width: 690px) {
+  .connector { grid-template-columns: 34px 1fr; align-items: start; gap: 10px 13px; }
+  .connector-icon { width: 34px; height: 34px; border-radius: 9px; }
+  .connector > :nth-child(3) { grid-column: 2; justify-self: start; }
+  .connector > :nth-child(3) .btn, .connector > .btn { min-height: 36px; }
+  .composer-title { gap: 3px; }
+  .composer-title .source-trigger { font-size: 12px; min-height: 32px; }
+}
+
+.handoff-dialog { width: min(610px, 100% - 20px); }
+.handoff-dialog .dialog-body { gap: 13px; }
+.handoff-dialog > .dialog-body > .filters { border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+.handoff-dialog .input-icon input { flex: 1; }
+.handoff-dialog .pager { margin-block: 0; }
+.choose-agent-task { max-height: min(50dvh, 420px); overflow-y: auto; }
+.choose-agent-task button { display: flex; text-align: left; width: 100%; border-radius: var(--r); padding: 9px;
+  font-size: 13px; justify-content: flex-start; gap: 10px; }
+.choose-agent-task button:hover { background: var(--hover); }
+.choose-agent-task button > span:first-child { min-width: 0; flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.choose-agent-task small { display: flex; align-items: baseline; color: var(--quiet); gap: 7px; margin-top: 2px; }
+.choose-agent-task small > span { text-overflow: ellipsis; overflow: hidden; }
+.choose-agent-task small > code { font-size: 11px; }
+.handoff-checks { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; font-size: 12px; color: var(--quiet); }
+.handoff-checks > code { background: var(--selected); padding: 2px 5px; border-radius: 5px; color: var(--ink); }
+@media (max-width: 560px) {
+  .choose-agent-task small { align-items: start; flex-direction: column; gap: 2px; }
+  .choose-agent-task small > span { max-width: 100%; }
+}
+.selected-task, .handoff-base { display: flex; gap: 8px; align-items: center; }
+.selected-task { justify-content: space-between; font-size: 14px; line-height: 1.4; }
+.selected-task .quiet, .handoff-base { color: var(--quiet); font-size: 12px; }
+.selected-task .quiet { margin-right: 6px; }
+.share-scope, .launch-steps { display: grid; gap: 8px; }
+.share-scope { background: var(--well); padding: 13px 15px; border-radius: 10px; border: 1px solid var(--line); }
+.handoff-base { flex-wrap: wrap; padding-bottom: 5px; }
+.handoff-base code { font-size: 11.5px; }
+.setup-steps, .allowed-files { font-size: 13px; color: var(--secondary); }
+.setup-steps summary, .allowed-files summary { color: var(--secondary); display: flex; gap: 5px; align-items: center; }
+.handoff-dialog details[open] > summary > svg:first-child { transform: rotate(90deg); }
+.handoff-dialog summary:hover { color: var(--ink); }
+.setup-steps p { margin-block: 7px; }
+.allowed-files { font-size: 12px; padding-left: 22px; }
+.allowed-files code { display: block; margin-block: 3px; }
+.handoff-command { border-radius: var(--r); display: flex; align-items: center; gap: 10px;
+  background: var(--well); border: 1px solid var(--line); padding: 8px 9px 8px 13px; }
+.handoff-command code { flex: 1; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+.run-once .field { margin: 8px 0; }
+.launch-steps, .setup-steps, .handoff-command, .share-scope, .allowed-files { min-width: 0; }
+.allowed-files code, .selected-task strong { overflow-wrap: anywhere; }
+.handoff-command button { color: var(--ink); }
+.task-path .agent-link { min-height: 28px; font-size: 12.5px; padding: 3px 6px; }
+@media (max-width: 680px) {
+  .task-path .agent-link span { display: none; }
+  .task-path .agent-link { width: 32px; min-height: 32px; }
+  .share-scope { padding: 11px; }
+  .handoff-dialog .filters button { font-size: 12.5px; padding-inline: 8px; }
+  .handoff-command { flex-direction: column; gap: 4px; align-items: flex-end; }
+  .handoff-command code { width: 100%; }
+}
+
+.share-failure { display: grid; gap: 8px; padding-block: 8px; border-block: 1px solid var(--line); }
+.share-failure .spread { color: var(--secondary); font-size: 12.5px; }
+.share-failure pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: var(--panel); }
+.handoff-dialog .setup-steps .handoff-command { margin-top: 9px; }
+
+.status-dialog pre { font: 14px/1.65 var(--sans); max-height: 42dvh; white-space: pre-wrap; overflow-wrap: anywhere; }
+.status-dialog .spread .btn.ghost { color: var(--on-primary); background: var(--primary); }
+.status-dialog .spread .btn.ghost:hover { filter: brightness(.94); }
+
+
+/* Distinguish CLI-reported activity from worker validation and approval. */
+.cli-sessions { min-width: 0; border: 1px solid var(--line); border-radius: 9px; margin-block: 14px; background: var(--well); }
+.cli-sessions > h3 { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin: 0; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.cli-sessions > h3 small { color: var(--quiet); margin-inline-start: auto; font-weight: 400; }
+.cli-sessions > p, .cli-sessions summary { color: var(--secondary); padding: 8px 14px; margin: 0; border-top: 1px solid var(--line); font-size: 12.5px; }
+.cli-sessions summary:hover { color: var(--ink); }
+.cli-session { display: grid; gap: 5px; padding: 11px 14px; font-size: 13px; min-width: 0; }
+.cli-session + .cli-session { border-top: 1px solid var(--line); }
+.cli-meta { display: flex; flex-wrap: wrap; gap: 6px 9px; align-items: center; }
+.cli-meta code, .cli-meta > span:not(.badge), .cli-session small { font-size: 12px; color: var(--secondary); }
+.cli-meta small { margin-inline-start: auto; }
+.cli-session > a { display: flex; gap: 5px; align-items: center; min-width: 0; width: fit-content; max-width: 100%; }
+.cli-session > a:hover { text-decoration: underline; }
+.cli-session > a span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.cli-session > a svg { color: var(--quiet); flex-shrink: 0; }
+.cli-session ol { display: flex; align-items: center; list-style: none; flex-wrap: wrap; padding: 0; gap: 5px; margin: 0; }
+.cli-session li { display: inline-flex; align-items: center; color: var(--secondary); gap: 4px; font-size: 12px; }
+.cli-session li svg { color: var(--quiet); }
+.cli-session li:first-child svg { display: none; }
+.handoff-dialog .cli-sessions { margin: 0; }
+@media (max-width: 680px) {
+  .handoff-dialog .dialog-body > header, .source-dialog .dialog-body > header {
+    position: sticky; top: 0; margin: -18px -16px 0; padding: 14px 16px 12px; z-index: 2;
+    background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  .cli-session { padding: 10px; }
+  .cli-meta { gap: 5px 7px; }
+}

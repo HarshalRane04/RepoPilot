@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from pathlib import Path
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from repopilot_contracts import AgentRunState, ImplementationPlan, PlanApprovalStatus, ToolBlockType, ToolCallRequest
 
@@ -47,7 +48,7 @@ class FakeDb:
         self.added: list[object] = []
         self.commits = 0
 
-    async def get(self, model, item_id):
+    async def get(self, model, item_id, **_options):
         if model is AgentRun and self.run is not None and self.run.id == item_id:
             return self.run
         if model is Plan and self.plan is not None and self.plan.id == item_id:
@@ -210,7 +211,7 @@ def test_executor_runs_batched_read_files_with_per_file_errors() -> None:
     assert any(getattr(item, "step_name", "") == "TOOL_CALL:repo.read_files" for item in db.added)
 
 
-def test_repo_read_tools_filter_sensitive_workspace_files() -> None:
+def test_repo_read_tools_filter_sensitive_workspace_files(dummy_pem) -> None:
     run = AgentRun(id=uuid4(), state=AgentRunState.WAIT_FOR_APPROVAL.value)
     workspace = WORKSPACE_ROOT / str(run.id)
     shutil.rmtree(workspace, ignore_errors=True)
@@ -218,7 +219,7 @@ def test_repo_read_tools_filter_sensitive_workspace_files() -> None:
     (workspace / "app.py").write_text("print('ok')\n", encoding="utf-8")
     (workspace / ".env.local").write_text("MODEL_API_KEY=sk-live-secret-value-1234567890\n", encoding="utf-8")
     (workspace / ".npmrc").write_text("//registry.example/:_authToken=npm-secret-token\n", encoding="utf-8")
-    (workspace / "id_ed25519").write_text("-----BEGIN OPENSSH PRIVATE KEY-----\n", encoding="utf-8")
+    (workspace / "id_ed25519").write_text(dummy_pem("OPENSSH PRIVATE KEY") + "\n", encoding="utf-8")
     (workspace / "secrets").mkdir()
     (workspace / "secrets" / "config.json").write_text('{"token":"ghp_live_secret_value"}\n', encoding="utf-8")
     db = FakeDb(run=run)
@@ -285,7 +286,7 @@ def test_repo_read_tools_filter_sensitive_workspace_files() -> None:
     assert "sensitive file" in (read_secret.blocked_reason or "")
 
 
-def test_workspace_create_run_copy_excludes_sensitive_files(monkeypatch, tmp_path: Path) -> None:
+def test_workspace_create_run_copy_excludes_sensitive_files(monkeypatch, tmp_path: Path, dummy_pem) -> None:
     monkeypatch.setattr(settings, "repository_workspace_root", str(tmp_path))
     plan_id = uuid4()
     issue_id = uuid4()
@@ -301,7 +302,7 @@ def test_workspace_create_run_copy_excludes_sensitive_files(monkeypatch, tmp_pat
     (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
     (source / ".env.local").write_text("MODEL_API_KEY=sk-live-secret-value-1234567890\n", encoding="utf-8")
     (source / ".pypirc").write_text("password = pypi-secret\n", encoding="utf-8")
-    (source / "private.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (source / "private.pem").write_text(dummy_pem() + "\n", encoding="utf-8")
     (source / "secrets").mkdir()
     (source / "secrets" / "config.json").write_text('{"token":"ghp_live_secret_value"}\n', encoding="utf-8")
     target = WORKSPACE_ROOT / str(run.id)
@@ -521,7 +522,10 @@ def test_apply_patch_rechecks_actual_diff_paths_and_rolls_back(monkeypatch) -> N
         shutil.rmtree(workspace, ignore_errors=True)
 
 
-def test_executor_allows_workspace_write_under_approved_test_directory() -> None:
+@pytest.mark.parametrize("target, permitted", [
+    ("apps/api/tests/test_approved.py", True), ("apps/api/tests/", False), ("apps/api/tests", False),
+])
+def test_executor_allows_only_the_selected_test_file(target, permitted) -> None:
     plan_id = uuid4()
     issue_id = uuid4()
     run = AgentRun(id=uuid4(), plan_id=plan_id, state=AgentRunState.CREATE_BRANCH.value)
@@ -533,7 +537,7 @@ def test_executor_allows_workspace_write_under_approved_test_directory() -> None
             plan_id=plan_id,
             issue_id=issue_id,
             files_to_modify=["apps/api/app/approved.py"],
-            tests_to_add=["apps/api/tests/"],
+            tests_to_add=[target],
         ),
     )
     workspace = WORKSPACE_ROOT / str(run.id)
@@ -554,12 +558,15 @@ def test_executor_allows_workspace_write_under_approved_test_directory() -> None
                 ),
             )
         )
-        assert (workspace / "apps" / "api" / "tests" / "test_approved.py").is_file()
+        assert (workspace / "apps" / "api" / "tests" / "test_approved.py").is_file() is permitted
     finally:
         shutil.rmtree(workspace, ignore_errors=True)
 
-    assert result.status == "succeeded"
-    assert result.output["path"] == "apps/api/tests/test_approved.py"
+    if permitted:
+        assert result.status == "succeeded"
+        assert result.output["path"] == "apps/api/tests/test_approved.py"
+    else:
+        assert result.status == "blocked"
 
 
 def test_unsafe_in_process_dependency_audit_adapter_is_not_exposed(monkeypatch) -> None:

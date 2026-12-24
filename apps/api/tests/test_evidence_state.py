@@ -175,3 +175,18 @@ def test_ci_readiness_requires_every_current_validation_and_completed_security_s
         ]
     )
     assert asyncio.run(CIAnalyzer()._can_mark_ready(no_scan_db, run_id=run_id)) is False
+
+
+def test_a_passing_command_is_not_an_entire_approved_suite():
+    from app.services.evidence_state import reviewed_validation
+
+    check = validation("passed")
+    step = AgentStep(run_id=check.run_id, step_name="VALIDATION_COMPLETE", status="succeeded",
+                     output_json={"patch_hash": "patch-2"})
+    summary, remaining = reviewed_validation([check], [step], patch_hash="patch-1", planned=["pytest"])
+    assert not remaining and summary["status"] == "incomplete" and "completion" in summary["reason"]
+    step.output_json["patch_hash"] = "patch-1"
+    summary, remaining = reviewed_validation([check], [step], patch_hash="patch-1", planned=["pytest", "ruff check ."])
+    assert remaining == ["ruff check ."] and summary["status"] == "incomplete"
+    summary, remaining = reviewed_validation([check], [step], patch_hash="patch-1", planned=["pytest"])
+    assert not remaining and summary["status"] == "passed"

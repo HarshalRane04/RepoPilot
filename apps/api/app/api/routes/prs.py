@@ -3,7 +3,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from repopilot_contracts import CIAnalysisRequest, CIAnalysisResult, PullRequestSummaryResponse
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AgentRun, AgentStep, Issue, Plan, PullRequest, Repository, SecurityFinding, ValidationResult
@@ -11,8 +11,10 @@ from app.db.session import get_db
 from app.services.auth import CurrentUser, get_current_user
 from app.services.authorization import require_pr_access, require_role
 from app.services.ci_analyzer import CIAnalyzer
-from app.services.evidence_state import security_scan_evidence_summary, validation_evidence_summary
+from app.services.evidence_state import REVIEW_STEPS, reviewed_validation, security_scan_evidence_summary
+from app.services.pull_ci import review_status, sync_ci, trusted_ci_steps
 from app.services.revision_planner import RevisionPlanner
+from app.services.security_envelope import rate_limit
 
 router = APIRouter()
 
@@ -89,16 +91,19 @@ async def _pr_summaries(prs: list[PullRequest], db: AsyncSession) -> list[dict[s
         select(AgentStep)
         .where(
             AgentStep.run_id.in_(run_ids),
-            AgentStep.step_name.in_(["OPEN_DRAFT_PR", "IMPLEMENT_PATCH", "RUN_SECURITY_CHECKS", "CODEQL_INGEST"]),
+            or_(
+                AgentStep.step_name.in_(["OPEN_DRAFT_PR", "IMPLEMENT_PATCH", *REVIEW_STEPS]),
+                and_(*trusted_ci_steps()),
+            ),
         )
-        .order_by(AgentStep.run_id, AgentStep.step_name, AgentStep.created_at.desc())
+        .order_by(AgentStep.run_id, AgentStep.step_name, AgentStep.created_at.desc(), AgentStep.id.desc())
     )
     latest_steps: dict[tuple[UUID, str], AgentStep] = {}
-    security_steps_by_run: dict[UUID, list[AgentStep]] = {}
+    evidence_by_run: dict[UUID, list[AgentStep]] = {}
     for step in step_rows.scalars().all():
         latest_steps.setdefault((step.run_id, step.step_name), step)
-        if step.step_name in {"RUN_SECURITY_CHECKS", "CODEQL_INGEST"}:
-            security_steps_by_run.setdefault(step.run_id, []).append(step)
+        if step.step_name in REVIEW_STEPS:
+            evidence_by_run.setdefault(step.run_id, []).append(step)
 
     summaries: list[dict[str, object]] = []
     for pr in prs:
@@ -110,6 +115,7 @@ async def _pr_summaries(prs: list[PullRequest], db: AsyncSession) -> list[dict[s
         plan_json = plan.plan_json if plan is not None else {}
         patch_step = latest_steps.get((pr.run_id, "IMPLEMENT_PATCH"))
         current_patch_hash = _patch_hash_from_step(patch_step)
+        ci = latest_steps.get((pr.run_id, "WAIT_FOR_CI")) if pr.url.startswith("https://github.com/") else None
         run_validations = validations_by_run.get(pr.run_id, [])
         run_findings = findings_by_run.get(pr.run_id, [])
         if current_patch_hash:
@@ -118,13 +124,14 @@ async def _pr_summaries(prs: list[PullRequest], db: AsyncSession) -> list[dict[s
         summaries.append(
             _pr_summary_payload(
                 pr=pr,
+                conclusion=ci.output_json.get("conclusion") if ci else None,
                 issue=issue,
                 repository=repository,
                 plan=plan,
                 plan_json=plan_json,
                 validations=run_validations,
                 findings=run_findings,
-                security_steps=security_steps_by_run.get(pr.run_id, []),
+                steps=list(reversed(evidence_by_run.get(pr.run_id, []))),
                 pr_mode=_pr_mode_from_step(pr, latest_steps.get((pr.run_id, "OPEN_DRAFT_PR"))),
                 current_patch_hash=current_patch_hash,
                 changed_files=_patch_files_from_step(patch_step),
@@ -136,23 +143,28 @@ async def _pr_summaries(prs: list[PullRequest], db: AsyncSession) -> list[dict[s
 def _pr_summary_payload(
     *,
     pr: PullRequest,
+    conclusion: str | None,
     issue: Issue | None,
     repository: Repository | None,
     plan: Plan | None,
     plan_json: dict[str, object],
     validations: list[ValidationResult],
     findings: list[SecurityFinding],
-    security_steps: list[AgentStep],
+    steps: list[AgentStep],
     pr_mode: str,
     current_patch_hash: str | None,
     changed_files: list[str],
 ) -> dict[str, object]:
     github_url = pr.url if pr_mode == "real_github" and pr.url.startswith(("https://", "http://")) else None
+    validation, _ = reviewed_validation(
+        validations, steps, patch_hash=current_patch_hash,
+        planned=_string_list(plan_json.get("commands_to_run")) if plan_json.get("source") else None,
+    )
     planned_files = _string_list(plan_json.get("files_to_modify")) + _string_list(plan_json.get("tests_to_add"))
     return {
-        "pr_id": str(pr.id), "run_id": str(pr.run_id), "pr_number": pr.pr_number, "url": pr.url,
+        "pr_id": str(pr.id), "run_id": str(pr.run_id), "pr_number": abs(pr.pr_number), "url": pr.url,
         "pr_mode": pr_mode, "is_local_record": pr_mode == "local_record", "github_url": github_url,
-        "status": pr.status, "ci_status": pr.ci_status, "risk_score": pr.risk_score, "created_at": pr.created_at,
+        "status": review_status(pr, conclusion), "ci_status": conclusion, "risk_score": pr.risk_score, "created_at": pr.created_at,
         "issue": {"id": str(issue.id), "number": issue.number, "title": issue.title, "status": issue.status} if issue else None,
         "repository": {
             "id": str(repository.id), "owner": repository.owner, "name": repository.name,
@@ -184,9 +196,9 @@ def _pr_summary_payload(
             }
             for item in findings
         ],
-        "validation_evidence": validation_evidence_summary(validations, patch_hash=current_patch_hash),
+        "validation_evidence": validation,
         "security_scan": security_scan_evidence_summary(
-            security_steps,
+            steps,
             patch_hash=current_patch_hash,
             findings=findings,
         ),
@@ -242,6 +254,19 @@ async def _pr_mode(pr: PullRequest, db: AsyncSession) -> str:
     if pr.url.startswith(("https://", "http://")):
         return "real_github"
     return "local_record"
+
+
+@router.post("/{pr_id}/sync", dependencies=[Depends(rate_limit("sync-ci", limit_attr="rate_limit_expensive_per_minute"))])
+async def refresh_github_checks(
+    pr_id: UUID, current_user: CurrentUser = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> dict:
+    pr = await require_pr_access(db, pr_id=pr_id, current_user=current_user, action="write")
+    try:
+        result = await sync_ci(db, pr=pr, actor_id=current_user.username)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    await db.commit()
+    return result
 
 
 @router.post("/{pr_id}/ci", response_model=CIAnalysisResult)

@@ -9,12 +9,36 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import AgentRun, AgentStep, PullRequest, SecurityFinding, ValidationResult
+from app.db.models import AgentRun, AgentStep, Plan, PullRequest, SecurityFinding, ValidationResult
 from app.services.audit import record_audit
-from app.services.evidence_state import security_scan_evidence_summary, validation_evidence_summary
+from app.services.evidence_state import REVIEW_STEPS, reviewed_validation, security_scan_evidence_summary, validation_evidence_summary
 from app.services.model_gateway import ModelGateway
 from app.services.security_envelope import redact_text
 from app.services.state_machine import TERMINAL_STATES, transition_run
+
+
+FAILURES = {"failure", "timed_out", "error", "action_required", "startup_failure", "stale"}
+WAITING = {"queued", "in_progress", "requested", "waiting", "pending"}
+
+
+def check_conclusion(evidence: dict) -> str:
+    if (
+        evidence.get("pr_state") != "open"
+        or not evidence.get("published_head") or evidence["published_head"] != evidence.get("head")
+    ):
+        return "unknown"
+    states = {row["status"] for row in evidence["checks"]}
+    if states & FAILURES:
+        return "failure"
+    if "cancelled" in states:
+        return "cancelled"
+    if evidence["warnings"]:
+        return "unknown"
+    if not states or states & WAITING:
+        return "pending"
+    if states <= {"neutral", "skipped"}:
+        return "skipped"
+    return "success" if states <= {"neutral", "success", "skipped"} else "unknown"
 
 
 class CISummarySuggestion(BaseModel):
@@ -36,8 +60,11 @@ class CIAnalyzer:
         *,
         pr_id: UUID,
         request: CIAnalysisRequest,
-        trusted_evidence: bool = True,
+        trusted_evidence: bool = False,
         actor_id: str | None = None,
+        github: dict | None = None,
+        commit: bool = True,
+        analyze_log: bool = False,
     ) -> CIAnalysisResult:
         pr = await db.get(PullRequest, pr_id)
         if pr is None:
@@ -46,44 +73,59 @@ class CIAnalyzer:
         if run is None:
             raise ValueError(f"Agent run not found for pull request: {pr_id}")
 
+        if trusted_evidence and (
+            not github or not pr.url.startswith("https://github.com/") or check_conclusion(github) != request.conclusion
+        ):
+            raise ValueError("A matching GitHub check snapshot is required for a trusted result.")
         failure_reasons = self.failure_reasons(request.log_text)
         failed_job = self.failed_job(workflow_name=request.workflow_name, log_text=request.log_text)
         failing_command = self.failing_command(request.log_text)
         proposed_fix_path = self.proposed_fix_path(request.log_text)
         root_cause = failure_reasons[0] if failure_reasons else None
         summary = self.summary(conclusion=request.conclusion, failure_reasons=failure_reasons)
-        model_summary = await self.summary_with_model(
-            db,
-            run_id=run.id,
-            workflow_name=request.workflow_name,
-            conclusion=request.conclusion,
-            log_text=request.log_text,
-            deterministic_summary=CISummarySuggestion(
-                summary=summary,
-                failure_reasons=failure_reasons,
-                failed_job=failed_job,
-                failing_command=failing_command,
-                root_cause=root_cause,
-                proposed_fix_path=proposed_fix_path,
-            ),
-        )
-        if model_summary.failure_reasons == failure_reasons:
-            summary = model_summary.summary
-            failed_job = model_summary.failed_job or failed_job
-            failing_command = model_summary.failing_command or failing_command
-            root_cause = model_summary.root_cause or root_cause
-            proposed_fix_path = model_summary.proposed_fix_path or proposed_fix_path
+        # Pasted logs and tool simulations must stay local. Skip provider calls for
+        # successful jobs and webhook refreshes without an actionable failure.
+        if trusted_evidence and analyze_log and request.conclusion == "failure" and failure_reasons:
+            model_summary = await self.summary_with_model(
+                db,
+                run_id=run.id,
+                workflow_name=request.workflow_name,
+                conclusion=request.conclusion,
+                log_text=request.log_text,
+                deterministic_summary=CISummarySuggestion(
+                    summary=summary,
+                    failure_reasons=failure_reasons,
+                    failed_job=failed_job,
+                    failing_command=failing_command,
+                    root_cause=root_cause,
+                    proposed_fix_path=proposed_fix_path,
+                ),
+            )
+            if model_summary.failure_reasons == failure_reasons:
+                summary = model_summary.summary
+                failed_job = model_summary.failed_job or failed_job
+                failing_command = model_summary.failing_command or failing_command
+                root_cause = model_summary.root_cause or root_cause
+                proposed_fix_path = model_summary.proposed_fix_path or proposed_fix_path
         ready_for_review = False
         state_before = run.state
         state_change_applied = False
         if trusted_evidence:
             pr.ci_status = request.conclusion
+            closed = github.get("pr_state") in {"merged", "closed"}
             evidence_is_ready = (
-                run.state not in TERMINAL_STATES
+                not closed and run.state not in TERMINAL_STATES
                 and request.conclusion == "success"
-                and await self._can_mark_ready(db, run_id=run.id)
+                and await self._can_mark_ready(db, run_id=run.id, plan_id=run.plan_id)
             )
-            if evidence_is_ready and run.state == AgentRunState.WAIT_FOR_CI.value:
+            if closed and run.state in {"READY_FOR_REVIEW", "WAIT_FOR_CI"}:
+                pr.status = github["pr_state"]
+                await transition_run(
+                    db, run=run, next_state=AgentRunState.MERGED_OR_CLOSED, actor_type="github",
+                    reason=f"GitHub reported the PR as {pr.status}.", metadata={"pr_id": str(pr.id)},
+                )
+                state_change_applied = True
+            elif evidence_is_ready and run.state == AgentRunState.WAIT_FOR_CI.value:
                 pr.status = "ready_for_review"
                 await transition_run(
                     db,
@@ -96,8 +138,8 @@ class CIAnalyzer:
                 state_change_applied = True
             elif evidence_is_ready and run.state == AgentRunState.READY_FOR_REVIEW.value:
                 pr.status = "ready_for_review"
-            elif request.conclusion in {"failure", "cancelled"} and run.state not in TERMINAL_STATES:
-                pr.status = "blocked"
+            elif not evidence_is_ready and run.state not in TERMINAL_STATES:
+                pr.status = "blocked" if request.conclusion in {"failure", "cancelled"} else "waiting"
                 if run.state == AgentRunState.READY_FOR_REVIEW.value:
                     await transition_run(
                         db,
@@ -118,6 +160,7 @@ class CIAnalyzer:
                     "workflow_name": request.workflow_name,
                     "conclusion": request.conclusion,
                     "trusted_evidence": trusted_evidence,
+                    **({"github": github} if trusted_evidence else {}),
                     "summary": summary,
                     "failure_reasons": failure_reasons,
                     "failed_job": failed_job,
@@ -162,7 +205,8 @@ class CIAnalyzer:
                 "state_change_applied": state_change_applied,
             },
         )
-        await db.commit()
+        if commit:
+            await db.commit()
 
         return CIAnalysisResult(
             pr_id=str(pr.id),
@@ -258,7 +302,7 @@ class CIAnalyzer:
             return deterministic_summary
         return suggestion
 
-    async def _can_mark_ready(self, db: AsyncSession, *, run_id: UUID) -> bool:
+    async def _can_mark_ready(self, db: AsyncSession, *, run_id: UUID, plan_id: UUID | None = None) -> bool:
         patch_hash = await self._latest_patch_hash(db, run_id=run_id)
         if not patch_hash:
             return False
@@ -272,11 +316,21 @@ class CIAnalyzer:
                 select(AgentStep)
                 .where(
                     AgentStep.run_id == run_id,
-                    AgentStep.step_name.in_(["RUN_SECURITY_CHECKS", "CODEQL_INGEST"]),
+                    AgentStep.step_name.in_(REVIEW_STEPS),
                 )
                 .order_by(AgentStep.created_at.desc())
             )
         ).scalars().all()
+        if plan_id:
+            plan = await db.get(Plan, plan_id)
+            if not plan or not plan.plan_json.get("source"):
+                return False
+            verified, _ = reviewed_validation(
+                validations, list(reversed(security_steps)), patch_hash=patch_hash,
+                planned=plan.plan_json.get("commands_to_run", []),
+            )
+            if verified["status"] != "passed":
+                return False
         findings = (
             await db.execute(
                 select(SecurityFinding).where(

@@ -1,87 +1,99 @@
-# RepoPilot AI Demo Script
+# Follow a change from report to reviewed patch
 
-This script is written for the local single-tenant demo first, then the credentialed GitHub App smoke test. Keep the two modes separate in the narration: local mode proves the control plane and evidence model; credentialed mode proves real GitHub writes.
+Use your own local [installation](QUICKSTART.md). The sample contains a real bug and real tests. Its source is synthetic. No sign-in or provider token is needed on a fresh local installation.
 
-## Demo Setup
+## 1. Find the failing case
 
-1. Start the local stack.
+In **New task**, choose **Try a sample**. Inspect the proposed pagination rule. An exact multiple of the page size should not add another page. Choose **Create plan**. Open **Changes** and check that only `pagination.py` would change. The preview has not yet been executed.
 
-   ```bash
-   POSTGRES_PASSWORD=placeholder REDIS_PASSWORD=placeholder GITHUB_WEBHOOK_SECRET=change-me-local-dev SESSION_SECRET_KEY=placeholder DEV_HEADER_AUTH_ENABLED=true docker compose up -d --build
-   ```
+![The proposed one-line change, write scope, test command and approval controls](assets/walkthrough/plan.png)
 
-2. Apply migrations.
+## 2. Check the proposal
 
-   ```bash
-   docker compose exec api alembic upgrade head
-   ```
+Choose **Approve & run**. Open **Agents**. If the job finishes before the view opens, choose the recent run. Look for the repository, revision, check, recorded file, stages and their durations. The built-in sample should have no model calls. Follow the link to the patch or open **Checks** from the task.
 
-3. Open the dashboard at `http://localhost:3001`.
-4. Confirm the API is healthy at `http://localhost:8000/health`.
-5. Open Settings and show readiness blockers for missing live GitHub/model credentials.
+## 3. Verify what a passing check means
 
-## Local Control-Plane Demo
+Expand the check and choose **Run on original**. Inspect the original failures alongside the passing patch. The sample should have three failures on the original and seven passes on the patch. Check the command and directory. A passing command on both versions would give weaker evidence for this fix.
 
-1. Show the dashboard overview: activity, repositories, issues, plans, runs, draft PR records, security findings, evals, and settings.
-2. Send a signed `issues` webhook using the smoke command in `Docs/RUNBOOK.md`.
-3. Show the webhook delivery in Activity and the synced repository/issue in the dashboard.
-4. Index a local fixture or demo checkout and show cited repository context.
-5. Generate a plan and emphasize that the run stops at `WAIT_FOR_APPROVAL`.
-6. Approve the plan as an owner and show the approval ledger/hash.
-7. Start the run and execute the implementation lane in the isolated workspace.
-8. Open the run trace and show tool calls, policy decisions, diff hash, validation evidence, and redacted logs.
-9. Run security checks and show the security lifecycle state.
-10. Open the local draft PR record and PR summary. Explain that local mode does not write to GitHub.
-11. Ingest CI evidence or use the CI summary endpoint to show the run reaching review-ready state.
-12. Run evals and show per-task outcomes, category metrics, observed plan quality, context precision, observed patch quality, human edit distance, provider comparison ranking, and quality gates.
-13. Open `Docs/eval-reports/v1-local-latest.md` to show the baseline fixture report and the remaining false gates for missing observed model/provider evidence.
-14. If a provider key is configured in the encrypted local runtime secret store, run `make provider-planning-eval` and show the generated planning-only provider report without claiming patch-quality proof. Shell environment keys still work as an override for one-off runs.
+![The original fails three of seven tests and the patch passes all seven](assets/walkthrough/checks.png)
 
-Recommended demo issue:
+## 4. Finish a local review
 
-```text
-Fix repository list issue count display
+Read the diff and the scan result. Add a private note, mark the file **Viewed file**, then **Finish local review**. Open **Prepare update** to see the difference between a validated patch and a completed local review. Copy only what you want to share. No service is notified.
+
+![Reviewed pagination fix in a split diff, ready to download](assets/walkthrough/finished.png)
+
+## 5. Try your own work
+
+- For a developer checkout, use the [Git helper](QUICKSTART.md#review-an-existing-git-change). Compare the proposed change with an existing staged edit. Include any new test by name. Inspect **Bring back to Git** after review.
+- For a free-form bug, import a trusted package with its test config. Run the original first if a check is available. Use **Edit files** or [connect a coding tool](INTEGRATIONS.md#connect-a-coding-tool-to-a-task). Returning a proposal requires another review.
+- For a read-only review, open **Reviews → Open GitHub PR** and paste a public PR link such as [Flask #6168](https://github.com/pallets/flask/pull/6168). Switch to **Tests first**, inspect missing diff warnings and open **Checks**. Return to the same file. Live check states and unauthenticated GitHub rate limits can change.
+
+The [verification log](VERIFICATION.md) explains the synthetic fixtures and what remains unverified.
+
+## Reproduce the shipping fee example
+
+This is the example in the [README](../README.md). The existing tests check a $49 order and a $51 order. Add the missing boundary case and see whether it actually catches the bug.
+
+Start RepoPilot on its default ports. Run these commands from its root in a POSIX shell. They create a separate temporary Git repository with a local example identity. Nothing is pushed.
+
+```sh
+example="$(mktemp -d)/delivery"
+git init -q -b main "$example"
+cat > "$example/fees.py" <<'PY'
+def shipping_fee(subtotal):
+    """Standard shipping is free for orders of $50 or more."""
+    return 0 if subtotal > 50 else 5
+PY
+cat > "$example/test_fees.py" <<'PY'
+from fees import shipping_fee
+
+
+def test_small_order():
+    assert shipping_fee(49) == 5
+
+
+def test_large_order():
+    assert shipping_fee(51) == 0
+PY
+git -C "$example" add fees.py test_fees.py
+git -C "$example" -c user.name=Demo -c user.email=demo@example.invalid \
+  commit -qm "Add standard delivery fees"
 ```
 
-Recommended validation command:
+Now change the comparison and add a test in the same checkout. Leave both edits uncommitted.
 
-```bash
-pytest
+```sh
+cat >> "$example/test_fees.py" <<'PY'
+
+
+def test_threshold_order():
+    assert shipping_fee(50) == 0
+PY
+python3 - "$example/fees.py" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+path.write_text(path.read_text().replace("subtotal > 50", "subtotal >= 50"))
+PY
+python3 scripts/repopilot.py "$example" --review --check pytest
 ```
 
-## Credentialed GitHub Smoke Demo
+Check that the preview names only `fees.py` and `test_fees.py`. Send the selection to the local API.
 
-Run this only after the user supplies GitHub App credentials, an installation ID, and a disposable demo repository.
+```sh
+python3 scripts/repopilot.py "$example" --review --check pytest \
+  --title 'Apply free shipping at exactly $50' --send
+```
 
-1. Configure live secrets through the dashboard Settings screen or encrypted runtime secret store:
-   - `GITHUB_APP_ID`
-   - `GITHUB_INSTALLATION_ID`
-   - `GITHUB_APP_PRIVATE_KEY` or `GITHUB_PRIVATE_KEY_PATH`
-   - `GITHUB_WEBHOOK_SECRET`
-   - `GITHUB_CLIENT_ID`
-   - `GITHUB_CLIENT_SECRET`
-   - `SESSION_SECRET_KEY`
-2. Keep `GITHUB_WRITES_ENABLED=false` until read-only GitHub App verification, repository sync, webhook delivery, and model verification pass. Enable `GITHUB_WRITES_ENABLED=true` only for the disposable demo repository smoke test.
-3. Verify installation-token creation through Settings or `/settings/github/app/verify`.
-4. Send a real GitHub issue event from the demo repository.
-5. Use `/repopilot status` and `/repopilot approve` comments to prove collaborator permission checks.
-6. Run an approved, low-risk issue through branch creation, commit creation, and draft PR creation.
-7. Confirm the draft PR body contains only stored evidence: plan, changed files, validation, security, CI status, trace/cost, and rollback notes.
-8. Disable `GITHUB_WRITES_ENABLED` and show that writes fail closed.
+Follow the printed link, inspect the two changes and choose **Approve & run**. Open **Checks**, run **Run on original**, then **Run with changed tests**.
 
-## Recording Checklist
+| Copy | Expected result | What it tells you |
+| --- | --- | --- |
+| Original | 2 passed | Existing coverage missed the exact threshold. |
+| Original + changed tests | 1 failed, 2 passed | Open **Inspect regression output**. `test_threshold_order` should report a $5 fee instead of $0. |
+| Patch | 3 passed | The correction fixes that case and preserves both neighboring examples. |
 
-- Capture dashboard overview.
-- Capture readiness settings.
-- Capture plan review before approval.
-- Capture run trace after implementation.
-- Capture security findings and PR evidence.
-- Capture eval report.
-- Capture real GitHub draft PR only after credentialed smoke succeeds.
-
-## Claims To Avoid Until Proven
-
-- Do not claim autonomous merging.
-- Do not claim production GitHub write readiness before the credentialed smoke test.
-- Do not claim live model quality before provider-backed evals run with observed plan-quality, context-precision, patch-quality, human-edit-distance, provider ranking, cost, and latency evidence.
-- Do not claim browser-polished release readiness before desktop/mobile screenshots are captured.
+The results cover only these three inputs. Review the code before using it. The helper never stages or commits your proposed edits.

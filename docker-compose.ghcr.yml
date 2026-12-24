@@ -24,7 +24,7 @@ x-api-env: &api-env
   GITHUB_APP_VERIFIED_INSTALLATION_ID: ${GITHUB_APP_VERIFIED_INSTALLATION_ID:-}
   GITHUB_WRITE_SMOKE_VERIFIED_AT: ${GITHUB_WRITE_SMOKE_VERIFIED_AT:-}
   GITHUB_OAUTH_CALLBACK_URL: ${GITHUB_OAUTH_CALLBACK_URL:-http://localhost:8000/auth/github/callback}
-  WEB_APP_URL: ${WEB_APP_URL:-http://localhost:3001}
+  WEB_APP_URL: ${WEB_APP_URL:-http://localhost:${REPOPILOT_HOST_WEB_PORT:-3001}}
   GITHUB_API_BASE_URL: ${GITHUB_API_BASE_URL:-https://api.github.com}
   GITHUB_WEB_BASE_URL: ${GITHUB_WEB_BASE_URL:-https://github.com}
   GITHUB_WRITES_ENABLED: ${GITHUB_WRITES_ENABLED:-false}
@@ -127,7 +127,7 @@ services:
     environment:
       <<: *api-env
     ports:
-      - "8000:8000"
+      - "${REPOPILOT_BIND_HOST:-127.0.0.1}:${REPOPILOT_HOST_API_PORT:-8000}:8000"
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8000/health"]
       interval: 10s
@@ -152,7 +152,13 @@ services:
     image: ${REPOPILOT_API_IMAGE:-ghcr.io/harshalrane04/repopilot-api:${REPOPILOT_IMAGE_TAG:-latest}}
     environment:
       <<: *api-env
-    command: celery -A app.worker.celery_app worker --loglevel=INFO
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker.celery_app inspect ping --destination celery@$$HOSTNAME --timeout 3"]
+      interval: 30s
+      timeout: 8s
+      start_period: 10s
+      retries: 3
+    command: celery -A app.worker.celery_app worker --loglevel=INFO --concurrency=${REPOPILOT_WORKER_CONCURRENCY:-2}
     volumes:
       - ./.local/repopilot-secrets:/home/appuser/.repopilot
       - agent_workspaces:/tmp/repopilot-agent-workspaces
@@ -200,9 +206,10 @@ services:
   web:
     image: ${REPOPILOT_WEB_IMAGE:-ghcr.io/harshalrane04/repopilot-web:${REPOPILOT_IMAGE_TAG:-latest}}
     environment:
-      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+      INTERNAL_API_URL: http://api:8000
+      REPOPILOT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:${REPOPILOT_HOST_API_PORT:-8000}}
     ports:
-      - "3001:3000"
+      - "${REPOPILOT_BIND_HOST:-127.0.0.1}:${REPOPILOT_HOST_WEB_PORT:-3001}:3000"
     depends_on:
       api:
         condition: service_healthy
@@ -223,9 +230,9 @@ services:
     mem_limit: ${SANDBOX_MEMORY_LIMIT:-1g}
     cpus: ${SANDBOX_CPUS:-1.0}
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=64m,uid=10001,gid=10001,mode=1770
+      - /tmp:rw,noexec,nosuid,size=640m,uid=10001,gid=10001,mode=1770
     volumes:
-      - agent_workspaces:/tmp/repopilot-agent-workspaces
+      - agent_workspaces:/tmp/repopilot-agent-workspaces:ro
       - sandbox_control:/run/repopilot-sandbox
     depends_on:
       storage-init:

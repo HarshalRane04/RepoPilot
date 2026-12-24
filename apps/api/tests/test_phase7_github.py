@@ -31,9 +31,9 @@ class FakeTokenProvider:
         return "installation-token"
 
 
-def test_github_app_token_provider_resolves_local_mounted_private_key_path(tmp_path) -> None:
+def test_github_app_token_provider_resolves_local_mounted_private_key_path(tmp_path, dummy_pem) -> None:
     key_path = tmp_path / "repopilot-local.private-key.pem"
-    key_path.write_text("-----BEGIN PRIVATE KEY-----\nredacted\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+    key_path.write_text(dummy_pem() + "\n", encoding="utf-8")
     runtime_store_path = tmp_path / "runtime-secrets.json"
     runtime_key_path = tmp_path / "runtime-secrets.key"
     config = SimpleNamespace(

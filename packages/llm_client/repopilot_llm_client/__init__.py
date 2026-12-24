@@ -11,6 +11,7 @@ from .provider_adapters import (
     ProviderCompletionRequest,
     build_completion_request,
     extract_completion_cost,
+    reported_completion_cost,
     extract_completion_content,
     extract_completion_usage,
 )
@@ -26,6 +27,7 @@ __all__ = [
     "ProviderCompletionRequest",
     "build_completion_request",
     "extract_completion_cost",
+    "reported_completion_cost",
     "extract_completion_content",
     "extract_completion_usage",
 ]

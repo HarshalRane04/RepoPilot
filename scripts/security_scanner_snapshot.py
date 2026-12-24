@@ -24,13 +24,18 @@ PYTHON_DEPENDENCY_MANIFEST_SUFFIXES = ("requirements.txt", "pyproject.toml")
 REQUIREMENT_NAME_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 PYTHON_AUDIT_VERSION = "3.12"
 PYTHON_AUDIT_PLATFORM = "x86_64-unknown-linux-gnu"
-SOURCE_BOUNDARY_ROOTS = ("apps", "packages", "services", "scripts", ".github/workflows")
+SOURCE_BOUNDARY_ROOTS = ("apps", "packages", "services", "integrations", "scripts", "tests", ".github/workflows")
 SOURCE_BOUNDARY_FILES = (
     ".env.example",
     "Makefile",
     "requirements.txt",
+    "pyproject.toml",
+    "package.json",
+    "package-lock.json",
     "docker-compose.yml",
     "docker-compose.ghcr.yml",
+    "docker-compose.dev.yml",
+    ".dockerignore",
 )
 
 
@@ -149,22 +154,27 @@ def default_runner(command: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(command, capture_output=True, check=False, text=True, timeout=180)
 
 
+def _source_files(root: Path):
+    # Never traverse local workspaces, secret stores, nested clones or installed
+    # dependencies when constructing the input for external package audits.
+    skip = {".git", ".local", ".venv", ".next", "node_modules", "__pycache__", ".pytest_cache", "release-artifacts"}
+    for name in SOURCE_BOUNDARY_FILES:
+        path = root / name
+        if path.is_file():
+            yield path
+    for name in SOURCE_BOUNDARY_ROOTS:
+        for folder, dirs, files in os.walk(root / name):
+            dirs[:] = [directory for directory in dirs if directory not in skip]
+            for file in files:
+                yield Path(folder) / file
+
+
 def source_fingerprint(root: Path) -> str:
     digest = hashlib.sha256()
-    ignored_parts = {".git", ".next", "node_modules", "__pycache__", ".pytest_cache", "release-artifacts"}
-    included_roots = [root / path for path in SOURCE_BOUNDARY_ROOTS]
-    extra_files = [root / path for path in SOURCE_BOUNDARY_FILES]
-    files: list[Path] = []
-    for included_root in included_roots:
-        if included_root.is_file():
-            files.append(included_root)
-        elif included_root.exists():
-            files.extend(path for path in included_root.rglob("*") if path.is_file())
-    files.extend(path for path in extra_files if path.is_file())
-    for path in sorted(set(files)):
+    for path in sorted(set(_source_files(root))):
         relative = path.relative_to(root)
-        if ignored_parts.intersection(relative.parts):
-            continue
+        if path.is_symlink():
+            raise ValueError(f"Release source must be regular files. Check {relative.as_posix()}.")
         digest.update(relative.as_posix().encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())
@@ -202,14 +212,12 @@ def collect_tool_version(name: str, command: list[str], *, runner: Runner = defa
 
 
 def find_dependency_manifests(root: Path) -> list[str]:
-    manifests: list[str] = []
-    ignored_parts = {".git", "node_modules", ".next", "__pycache__", ".pytest_cache"}
-    for pattern in DEPENDENCY_MANIFEST_PATTERNS:
-        for path in root.rglob(pattern):
-            if ignored_parts.intersection(path.relative_to(root).parts):
-                continue
-            manifests.append(path.relative_to(root).as_posix())
-    return sorted(set(manifests))
+    manifests = {
+        path.relative_to(root).as_posix()
+        for path in _source_files(root)
+        if path.name in DEPENDENCY_MANIFEST_PATTERNS and not path.is_symlink()
+    }
+    return sorted(manifests)
 
 
 def normalize_distribution_name(value: str) -> str:
@@ -454,6 +462,7 @@ def collect_snapshot(
     env = os.environ if env is None else env
     env_flags = {key: parse_bool(env.get(key)) for key in SECURITY_ENV_KEYS}
     dependency_manifests = find_dependency_manifests(root)
+    npm_roots = [Path(name).parent for name in dependency_manifests if Path(name).name == "package-lock.json"]
     codeql_workflow_present = any((root / ".github/workflows").glob("*codeql*.yml")) or any(
         (root / ".github/workflows").glob("*codeql*.yaml")
     )
@@ -514,6 +523,9 @@ def collect_snapshot(
                     "--exclude",
                     "node_modules",
                     str(root / "apps/api/app"),
+                    str(root / "apps/web/app"),
+                    str(root / "apps/web/lib"),
+                    str(root / "integrations/mcp"),
                     str(root / "packages"),
                     str(root / "services"),
                     str(root / "scripts"),
@@ -645,14 +657,14 @@ def collect_snapshot(
                                 runner=runner,
                             )
                         )
-            if any(path.endswith("package-lock.json") for path in dependency_manifests):
+            for project in npm_roots:
                 audit_executions.append(
                     run_scan(
-                        "npm-audit",
+                        "npm-audit" if project == Path("apps/web") else "npm-audit:" + project.as_posix(),
                         [
                             "npm",
                             "--prefix",
-                            str(root / "apps/web"),
+                            str(root / project),
                             "audit",
                             "--package-lock-only",
                             "--omit=dev",
@@ -679,8 +691,8 @@ def collect_snapshot(
                     )
                 elif python_manifests:
                     audited_inputs.append("no external Python registry requirements")
-                if any(path.endswith("package-lock.json") for path in dependency_manifests):
-                    audited_inputs.append("the npm production lockfile")
+                if npm_roots:
+                    audited_inputs.append(f"{len(npm_roots)} npm production lockfile(s)")
                 detail = (
                     f"Dependency audits passed for {', '.join(audited_inputs)} across "
                     f"{len(dependency_manifests)} discovered manifests."

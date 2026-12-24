@@ -1,0 +1,23 @@
+# Optional live source mounts for contributors. Use with docker-compose.yml.
+x-python-source: &python-source
+  - ./apps/api/app:/app/apps/api/app:ro
+  - ./apps/api/alembic:/app/apps/api/alembic:ro
+  - ./apps/api/alembic.ini:/app/apps/api/alembic.ini:ro
+  - ./packages:/app/packages:ro
+
+services:
+  api:
+    volumes: *python-source
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir /app/apps/api/app --reload-dir /app/packages
+  worker:
+    volumes: *python-source
+  beat:
+    volumes: *python-source
+  web:
+    build:
+      target: development
+    volumes:
+      - ./apps/web/app:/app/apps/web/app:ro
+      - ./apps/web/lib:/app/apps/web/lib:ro
+      - ./apps/web/public:/app/apps/web/public:ro
+      - ./apps/web/next.config.mjs:/app/apps/web/next.config.mjs:ro

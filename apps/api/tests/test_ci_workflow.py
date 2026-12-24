@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+import pytest
+import yaml
+
+from scripts.check_codeql_output import codeql_counts
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -16,6 +22,48 @@ def test_ci_workflow_runs_feature_branch_matrix_once_and_cancels_stale_runs() ->
     assert workflow.count("timeout-minutes:") == 6
 
 
+def test_dependabot_covers_runtime_dockerfiles_and_node_lockfiles() -> None:
+    updates = yaml.safe_load(ROOT.joinpath(".github/dependabot.yml").read_text(encoding="utf-8"))["updates"]
+    for ecosystem, filename in (("docker", "Dockerfile"), ("npm", "package-lock.json")):
+        directories = [
+            directory
+            for update in updates
+            if update["package-ecosystem"] == ecosystem
+            for directory in (update["directories"] if "directories" in update else [update["directory"]])
+        ]
+        # Limit discovery to source roots. A local checkout can also contain
+        # imported repositories, test fixtures and dependency trees.
+        manifests = {
+            "/" + path.parent.relative_to(ROOT).as_posix()
+            for base in ("apps", "integrations", "services")
+            for path in ROOT.joinpath(base).glob(f"*/{filename}")
+        }
+        assert manifests
+        assert sorted(directories) == sorted(manifests)
+
+
+def test_codeql_distinguishes_clean_results_from_an_empty_or_failed_analysis(tmp_path):
+    with pytest.raises(ValueError, match="No CodeQL"):
+        codeql_counts(tmp_path)
+    tool = {"driver": {"name": "CodeQL"}, "extensions": [{"rules": [{"id": "first"}, {"id": "second"}]}]}
+    run = {"tool": tool, "results": []}
+
+    def report(name, **updates):
+        payload = {"version": "2.1.0", "runs": [{**run, **updates}]}
+        (tmp_path / name).write_text(json.dumps(payload))
+
+    report("javascript.sarif")
+    assert codeql_counts(tmp_path) == (2, 0)
+    report("python.sarif", results=[{"ruleId": "second"}])
+    assert codeql_counts(tmp_path) == (4, 1)
+    report("python.sarif", tool={"driver": tool["driver"]})
+    with pytest.raises(ValueError, match="any rules"):
+        codeql_counts(tmp_path)
+    report("python.sarif", invocations=[{"executionSuccessful": False}])
+    with pytest.raises(ValueError, match="unsuccessful"):
+        codeql_counts(tmp_path)
+
+
 def test_ci_workflow_uploads_scanner_posture_evidence() -> None:
     workflow = ROOT.joinpath(".github/workflows/ci.yml").read_text(encoding="utf-8")
 
@@ -25,7 +73,7 @@ def test_ci_workflow_uploads_scanner_posture_evidence() -> None:
     assert 'CODEQL_ENABLED: "false"' in workflow
     assert "scripts/security_scanner_snapshot.py" in workflow
     assert "--allow-warnings" in workflow
-    assert "actions/upload-artifact@v6" in workflow
+    assert "actions/upload-artifact@" in workflow
     assert "security-scanner-posture-${{ github.run_id }}" in workflow
 
 
@@ -37,25 +85,29 @@ def test_ci_workflow_guards_ui_truth_and_privacy_copy() -> None:
 
 
 def test_ci_workflow_uses_node24_backed_github_actions() -> None:
-    workflow_paths = [
-        ".github/workflows/ci.yml",
-        ".github/workflows/codeql.yml",
-        ".github/workflows/provider-applied-patch-eval.yml",
-        ".github/workflows/provider-patch-eval.yml",
-        ".github/workflows/provider-planning-eval.yml",
-        ".github/workflows/provider-retrieval-eval.yml",
-        ".github/workflows/release.yml",
-    ]
-    combined = "\n".join(ROOT.joinpath(path).read_text(encoding="utf-8") for path in workflow_paths)
-
-    assert "actions/checkout@v4" not in combined
-    assert "actions/setup-node@v4" not in combined
-    assert "actions/setup-python@v5" not in combined
-    assert "actions/upload-artifact@v4" not in combined
-    assert "actions/checkout@v5" in combined
-    assert "actions/setup-node@v6" in combined
-    assert "actions/setup-python@v6" in combined
-    assert "actions/upload-artifact@v6" in combined
+    # Enforce a tested minimum on every use, including repeated release steps.
+    # A newer major still has to pass the jobs that exercise the action.
+    minimum_versions = {
+        "actions/checkout": 7,
+        "actions/setup-node": 6,
+        "actions/setup-python": 6,
+        "actions/upload-artifact": 7,
+        "docker/setup-buildx-action": 4,
+        "docker/login-action": 4,
+        "docker/metadata-action": 6,
+        "docker/build-push-action": 7,
+    }
+    seen = set()
+    for path in ROOT.joinpath(".github/workflows").glob("*.yml"):
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for job in workflow["jobs"].values():
+            for step in job.get("steps", []):
+                name, _, version = step.get("uses", "").partition("@")
+                if name in minimum_versions:
+                    seen.add(name)
+                    major = version.split(".")[0].removeprefix("v")
+                    assert major.isdigit() and int(major) >= minimum_versions[name], (path.name, step["uses"])
+    assert seen == minimum_versions.keys()
 
 
 def test_ci_workflow_checks_provider_retrieval_package_boundary() -> None:
@@ -117,9 +169,10 @@ def test_release_workflow_uploads_local_evidence_bundle_before_images() -> None:
     assert "scripts/deployment_validate.py" in workflow
     assert "release-evidence-${{ github.run_id }}" in workflow
     assert "needs: release-evidence" in workflow
-    assert "docker/login-action@v3" in workflow
-    assert "docker/metadata-action@v5" in workflow
-    assert "docker/build-push-action@v6" in workflow
+    assert "docker/setup-buildx-action@" in workflow
+    assert "docker/login-action@" in workflow
+    assert "docker/metadata-action@" in workflow
+    assert "docker/build-push-action@" in workflow
     assert "ghcr.io/${owner_lc}/repopilot-api" in workflow
     assert "ghcr.io/${owner_lc}/repopilot-web" in workflow
     assert "ghcr.io/${owner_lc}/repopilot-sandbox" in workflow

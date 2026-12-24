@@ -33,10 +33,10 @@ MODEL_PROVIDERS: tuple[ModelProviderOption, ...] = (
         default_base_url="https://api.openai.com/v1",
         docs_url="https://developers.openai.com/api/docs/models",
         models=(
-            ModelOption("gpt-5.5", "GPT-5.5", "1M", ("reasoning", "tools", "vision"), ("minimal", "low", "medium", "high")),
-            ModelOption("gpt-5.4", "GPT-5.4", "1M", ("reasoning", "tools", "vision"), ("minimal", "low", "medium", "high")),
-            ModelOption("gpt-5.4-mini", "GPT-5.4 mini", "400K", ("reasoning", "tools", "vision"), ("minimal", "low", "medium", "high")),
-            ModelOption("gpt-5.4-nano", "GPT-5.4 nano", "400K", ("reasoning", "low latency"), ("minimal", "low", "medium", "high")),
+            ModelOption("gpt-5.5", "GPT-5.5", "1M", ("reasoning", "tools", "vision"), ("none", "low", "medium", "high", "xhigh")),
+            ModelOption("gpt-5.4", "GPT-5.4", "1M", ("reasoning", "tools", "vision"), ("none", "low", "medium", "high", "xhigh")),
+            ModelOption("gpt-5.4-mini", "GPT-5.4 mini", "400K", ("reasoning", "tools", "vision"), ("none", "low", "medium", "high", "xhigh")),
+            ModelOption("gpt-5.4-nano", "GPT-5.4 nano", "400K", ("reasoning", "low latency"), ("none", "low", "medium", "high", "xhigh")),
         ),
     ),
     ModelProviderOption(
@@ -47,7 +47,7 @@ MODEL_PROVIDERS: tuple[ModelProviderOption, ...] = (
         default_base_url="https://api.anthropic.com",
         docs_url="https://platform.claude.com/docs/en/about-claude/models/overview",
         models=(
-            ModelOption("claude-opus-4-7", "Claude Opus 4.7", "1M", ("reasoning", "vision", "agents"), ("adaptive", "low", "medium", "high", "max")),
+            ModelOption("claude-opus-4-7", "Claude Opus 4.7", "1M", ("reasoning", "vision", "agents"), ("adaptive", "low", "medium", "high", "xhigh", "max")),
             ModelOption("claude-sonnet-4-6", "Claude Sonnet 4.6", "1M", ("reasoning", "vision", "coding"), ("adaptive", "low", "medium", "high", "max")),
             ModelOption("claude-haiku-4-5-20251001", "Claude Haiku 4.5", "200K", ("vision", "low latency")),
         ),
@@ -60,11 +60,11 @@ MODEL_PROVIDERS: tuple[ModelProviderOption, ...] = (
         default_base_url="https://generativelanguage.googleapis.com",
         docs_url="https://ai.google.dev/gemini-api/docs/models",
         models=(
-            ModelOption("gemini-3-pro-preview", "Gemini 3 Pro Preview", "1,048,576", ("thinking", "tools", "vision"), ("low", "medium", "high")),
+            ModelOption("gemini-3-pro-preview", "Gemini 3 Pro Preview", "1,048,576", ("thinking", "tools", "vision"), ("low", "high")),
             ModelOption("gemini-3-flash-preview", "Gemini 3 Flash Preview", "1,048,576", ("thinking", "tools", "computer use"), ("low", "medium", "high")),
-            ModelOption("gemini-2.5-pro", "Gemini 2.5 Pro", "1,048,576", ("thinking", "tools", "vision"), ("low", "medium", "high")),
-            ModelOption("gemini-2.5-flash", "Gemini 2.5 Flash", "1,048,576", ("thinking", "tools", "low latency"), ("low", "medium", "high")),
-            ModelOption("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", "1,048,576", ("low cost", "tools", "vision"), ("low", "medium", "high")),
+            ModelOption("gemini-2.5-pro", "Gemini 2.5 Pro", "1,048,576", ("thinking", "tools", "vision")),
+            ModelOption("gemini-2.5-flash", "Gemini 2.5 Flash", "1,048,576", ("thinking", "tools", "low latency")),
+            ModelOption("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite", "1,048,576", ("low cost", "tools", "vision")),
         ),
     ),
     ModelProviderOption(

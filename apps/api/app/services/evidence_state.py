@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime
+from app.services.validation import normalize_command
 from app.db.models import AgentStep, SecurityFinding, ValidationResult
 
 PASS_STATUSES = {"passed", "success", "succeeded"}
@@ -146,3 +147,40 @@ def _normalized(value: str) -> str:
 
 def _datetime_sort_key(value: datetime | None) -> datetime:
     return value or datetime.min
+
+def missing_commands(planned: list[str], events: list[dict], recorded: list[str]) -> list[str]:
+    """Match the reviewed command even when the runner uses a subdirectory or Python module alias."""
+    aliases = {step["approved_command"]: step["command"] for step in events if step.get("approved_command") and step.get("command")}
+    actual = {normalize_command(command) for command in recorded}
+    expected = {normalize_command(command): command for command in planned}
+    return [original for normalized, original in expected.items() if normalize_command(aliases.get(normalized, normalized)) not in actual]
+
+
+REVIEW_STEPS = ("RUN_SECURITY_CHECKS", "CODEQL_INGEST", "VALIDATION_STARTED", "VALIDATION_COMPLETE")
+
+
+def reviewed_validation(
+    validations: list[ValidationResult], steps: list[AgentStep], *, patch_hash: str | None, planned: list[str] | None,
+) -> tuple[dict, list[str]]:
+    """A passing command proves only that command. Source-bound plans also need a matching suite."""
+    events = [
+        step.output_json for step in steps if step.step_name == "VALIDATION_STARTED"
+        and step.output_json and step.output_json.get("patch_hash") == patch_hash
+    ]
+    remaining = missing_commands(
+        planned or [], events,
+        [v.command for v in validations if patch_hash and v.patch_hash == patch_hash and v.command],
+    )
+    validation = validation_evidence_summary(validations, patch_hash=patch_hash)
+    if planned is not None and validation["status"] == "passed":
+        complete = any(
+            step.step_name == "VALIDATION_COMPLETE" and step.status == "succeeded" and step.output_json
+            and step.output_json.get("patch_hash") == patch_hash for step in steps
+        )
+        if remaining or not complete:
+            validation["status"] = "incomplete"
+            validation["reason"] = (
+                "Some approved commands have no result for this patch." if remaining
+                else "Individual results are recorded, but the full suite has no completion record for this patch."
+            )
+    return validation, remaining

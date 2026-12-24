@@ -7,7 +7,6 @@ from uuid import UUID
 
 import httpx
 from repopilot_contracts import AgentRunState, PlanApprovalStatus, PolicyDecisionType
-from repopilot_contracts import CIAnalysisRequest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.models import AgentRun, AgentStep, GitHubEvent, Installation, Issue, Plan, PullRequest, Repository, utc_now
 from app.services.audit import record_audit
-from app.services.ci_analyzer import CIAnalyzer
+from app.services.pull_ci import sync_ci
 from app.services.github_webhooks import (
     GitHubEventNormalizer,
     NormalizedIssueCommentCommand,
@@ -25,10 +24,11 @@ from app.services.github_webhooks import (
 )
 from app.services.github_permissions import GitHubPermissionService
 from app.services.github_app import GitHubApiClient, GitHubIntegrationError
-from app.services.planning import implementation_plan_from_db
+from app.services.planning import implementation_plan_from_db, plan_approval_digest
 from app.services.policy import PolicyEngine
 from app.services.runtime_secrets import effective_settings
-from app.services.security_envelope import free_form_text_metadata, redact_text, stable_json_hash
+from app.services.security_envelope import free_form_text_metadata, redact_text
+from app.services.source_identity import verify_plan_source
 from app.services.state_machine import InvalidStateTransition, transition_run
 from app.services.triage import TriageService
 
@@ -118,12 +118,17 @@ def _minimized_webhook_payload(*, event_type: str, payload: dict) -> dict[str, o
         workflow_run = payload.get("workflow_run") if isinstance(payload.get("workflow_run"), dict) else {}
         base["workflow_run"] = {
             "id": workflow_run.get("id"),
+            "head_sha": workflow_run.get("head_sha"),
+            "status": workflow_run.get("status"),
             "name": workflow_run.get("name"),
             "conclusion": workflow_run.get("conclusion"),
             "pull_requests": _pull_request_numbers(workflow_run.get("pull_requests")),
             "display_title": redact_text(str(workflow_run.get("display_title") or "")),
             "html_url": workflow_run.get("html_url"),
         }
+    if event_type == "pull_request":
+        pull = payload.get("pull_request") or {}
+        base["pull_request"] = {"number": pull.get("number"), "head": _compact_dict(pull.get("head") or {}, {"sha"})}
     if event_type in {"check_run", "check_suite"}:
         check_key = event_type
         check_payload = payload.get(check_key) if isinstance(payload.get(check_key), dict) else {}
@@ -131,6 +136,7 @@ def _minimized_webhook_payload(*, event_type: str, payload: dict) -> dict[str, o
         app = check_payload.get("app") if isinstance(check_payload.get("app"), dict) else {}
         base[check_key] = {
             "name": check_payload.get("name"),
+            "head_sha": check_payload.get("head_sha"),
             "conclusion": check_payload.get("conclusion"),
             "status": check_payload.get("status"),
             "html_url": check_payload.get("html_url"),
@@ -349,11 +355,19 @@ async def _apply_authorized_command(
 
     if command == "approve" and plan is not None:
         implementation_plan = implementation_plan_from_db(plan)
-        approved_hash = stable_json_hash(implementation_plan.model_dump(mode="json", exclude={"plan_hash"}))
+        if (
+            plan.approval_status not in {"waiting", "draft"} or plan.plan_json.get("execution_blocker")
+            or PolicyEngine().evaluate_plan(implementation_plan).decision != PolicyDecisionType.ALLOW
+        ):
+            await record_audit(db, actor_type="github", actor_id=actor_id, action="plan.approval_blocked",
+                               entity_type="plan", entity_id=str(plan.id), metadata={"reason": "policy_or_status"})
+            return
+        await verify_plan_source(db, plan)
+        approved_hash = plan_approval_digest(plan)
         plan.approval_status = PlanApprovalStatus.APPROVED.value
         plan.approved_at = utc_now()
         plan.plan_json = {
-            **implementation_plan.model_dump(mode="json"),
+            **plan.plan_json,
             "plan_hash": approved_hash,
             "approved_plan_hash": approved_hash,
         }
@@ -474,6 +488,7 @@ async def _process_workflow_run_event(
             select(PullRequest).where(
                 PullRequest.repository_id == repository.id,
                 PullRequest.pr_number == normalized.pull_request_number,
+                ~PullRequest.url.startswith("local://"),
             )
         )
         if repository is not None
@@ -495,9 +510,9 @@ async def _process_workflow_run_event(
         )
         return "ignored"
 
-    conclusion = normalized.conclusion if normalized.conclusion in {"success", "failure", "cancelled", "skipped"} else "failure"
-    log_text = normalized.log_excerpt
-    if conclusion != "success" and normalized.workflow_run_id is not None:
+    conclusion = normalized.conclusion
+    log_text = ""
+    if conclusion == "failure" and normalized.workflow_run_id is not None:
         try:
             log_evidence = await GitHubApiClient().fetch_workflow_logs(
                 installation_id=normalized.installation_id,
@@ -531,15 +546,21 @@ async def _process_workflow_run_event(
                     "error": redact_text(str(exc))[:300],
                 },
             )
-    await CIAnalyzer().analyze_pr(
-        db,
-        pr_id=pr.id,
-        request=CIAnalysisRequest(
-            workflow_name=normalized.workflow_name,
-            conclusion=conclusion,
-            log_text=log_text,
-        ),
-    )
+    pr_id = str(pr.id)
+    try:
+        async with db.begin_nested():
+            await sync_ci(
+                db, pr=pr, event_head=normalized.head_sha, workflow_name=normalized.workflow_name,
+                event_conclusion=conclusion, log_text=log_text,
+            )
+    except ValueError as exc:
+        event.status = "blocked"
+        event.processed_at = utc_now()
+        await record_audit(
+            db, actor_type="system", action="ci.sync_blocked", entity_type="pull_request", entity_id=pr_id,
+            metadata={"reason": redact_text(str(exc))[:220]},
+        )
+        return "blocked"
     event.status = "processed"
     event.processed_at = utc_now()
     return "processed"

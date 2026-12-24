@@ -1,6 +1,11 @@
 .git
 .env
 .env.*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.npmrc
 .secrets
 apps/api/.secrets
 .local
@@ -12,6 +17,7 @@ __pycache__
 *.pyc
 *.egg-info
 apps/web/node_modules
+integrations/mcp/node_modules
 apps/web/.next
 node_modules
 Docs
@@ -20,3 +26,9 @@ Images
 page-*.png
 celerybeat-schedule
 apps/api/celerybeat-schedule
+
+output
+release-artifacts
+tests/agent_flow
+tmp
+.venv

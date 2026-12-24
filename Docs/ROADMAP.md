@@ -1,35 +1,24 @@
-# RepoPilot Release-Candidate Roadmap
+# RepoPilot roadmap
 
-RepoPilot is public as an open-source release candidate. It should not be described as production-ready until the proof gates below pass with current evidence.
+The roadmap describes the source checkout. Published releases may differ.
 
-## Completed RC Proof
+## Available from this checkout
 
-- Public repository visibility is enabled.
-- CI is green on `main`.
-- CodeQL runs successfully after public code scanning became available.
-- Local source-build validation, API tests, web typecheck, release hygiene, deployment validation, and release-image dry-run builds have passed.
-- The operator console, local control plane, safety gates, audit surfaces, and mocked/local workflow are implemented enough for public review.
-- Canonical GitHub source acquisition, bounded hybrid retrieval, iterative implementation tool use, one-click execution to `WAIT_FOR_CI`, patch-bound evidence, durable webhook retries, artifact downloads, and the isolated Unix-socket sandbox are implemented and locally verified.
+[Start a workspace](QUICKSTART.md) with a disposable example or a small, trusted project. Bring in a report, reproduce the bug, compare changes across checks and review the result. Git imports can return a correction to an existing checkout. A public GitHub pull request can be reviewed without checking it out. [Connectors](INTEGRATIONS.md) let a developer keep their existing tracker, conversation and coding client.
 
-## Remaining Before `v1.0.0`
+See the [verification record](VERIFICATION.md) for what ran against this revision, how to repeat it and which checks used simulated inputs. Historical release artifacts do not establish the status of this branch.
 
-1. Publish GHCR images from a strict release run and verify package visibility from a fresh account or host.
-2. Run `make ghcr-start-local` from a clean clone using the published image tag.
-3. Add live GitHub App, OAuth, webhook, session, and model-provider credentials through runtime secrets or GitHub Actions secrets.
-4. Run credential smoke in read-only mode with `GITHUB_WRITES_ENABLED=false`.
-5. Use a disposable demo repository to prove issue webhook intake, planning, approval, sandbox implementation, real draft PR creation, and CI ingestion.
-6. Enable `GITHUB_WRITES_ENABLED=true` only after read-only verification and write-smoke readiness pass.
-7. Run provider-backed planning, retrieval, patch-attempt, and applied-patch evals.
-8. Record plan quality, context precision, patch quality, human edit distance, provider comparison, cost, and latency evidence.
-9. Keep autonomous merge out of scope.
+## Next decisions, in order
 
-## Credential Moment
+| Decision | Evidence needed before expanding |
+| --- | --- |
+| Does the local workflow save review time? | Compare developers' own workflows with RepoPilot on an unseen bug, a mixed test change and a large PR. Record completion time, false confidence, missing setup and whether they voluntarily return. Follow the [pilot protocol](LINEAR_AND_CONNECTORS.md#test-the-switching-hypothesis-with-developers). |
+| Which environments deserve runner support? | Classify projects blocked by dependencies, toolchains, snapshot size or multiple roots. Validate a reproducible offline environment for each new class. Keep dependency installation and project execution separate. |
+| Which handoffs need deeper integration? | Verify restricted read access, disconnect, workspaces with the same issue key, rate limits and private-channel behavior in approved test installations. Validate the client-specific MCP setup and what each client shares with its provider. Measure manual steps before adding synchronization. |
+| Can a team rely on GitHub status? | Use an authorized disposable repository and installation to check identity, repository scoping, stale revisions, webhook delivery and replay. Test draft publication with explicit write approval, then compare a real check event with the actual head SHA. |
+| Should a hosted model be recommended? | Run fixed tasks with authorized provider calls. Compare correct changes, review effort, cost, failures and latency, with the original implementation and local checks as controls. |
+| Can this revision be released? | Verify CI, CodeQL and dependency findings at the release commit, migrations, restore, image digests and read-only startup. Follow the [release checklist](RELEASE_CHECKLIST.md). |
 
-The next point that requires user-provided credentials is live proof. Local tests can continue without secrets, but these checks cannot be completed honestly until the operator provides:
+## Operating limits
 
-- GitHub App ID, installation ID, and private key or private-key file path.
-- GitHub OAuth client ID and client secret.
-- GitHub webhook secret.
-- Session secret key for non-local deployment.
-- At least one model-provider API key and selected model names.
-- A disposable GitHub repository where RepoPilot is allowed to open a draft PR.
+The default installation is a local owner workspace for trusted code. The local path requires no paid accounts. Private provider setup belongs in the runtime secret store or an approved deployment secret manager. Read [credential handoff](CREDENTIAL_HANDOFF.md) and [security](SECURITY.md) before granting access. Keep GitHub writes and source transfer off until separately authorized. Merge stays with the repository owner.

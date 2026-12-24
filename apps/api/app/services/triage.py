@@ -29,6 +29,24 @@ REFACTOR_TERMS = ("refactor", "cleanup", "rename", "simplify")
 FEATURE_TERMS = ("add", "implement", "support", "feature", "new endpoint", "create")
 
 
+def _has_reproduction(text: str) -> bool:
+    # A report often arrives as an issue template, an assertion or a sentence.
+    # A heading on its own gives the developer nothing to reproduce.
+    for label in re.finditer(
+        r"\b(?:steps to reproduce|repro(?:duction)?(?: steps)?|how to reproduce|to reproduce)\b"
+        r"(?:[ \t*]*[:\-–—]|[ \t*]*\r?\n|[ \t]+by\b)", text,
+    ):
+        detail = text[label.end():].lstrip(" *\r\n\t").partition("\n")[0].strip(" .")
+        if len(detail) >= 3 and not detail.startswith("#") and detail not in {"n/a", "none", "unknown", "missing", "tbd", "not available"}:
+            return True
+    if re.search(r"\b(?:fails?|crashes?|breaks?|throws?|errors?|broken)\s+(?:when|if|after)\s+\S.{4,}", text):
+        return True
+    observed = re.search(r"\b(?:actual|observed|currently|instead|returns?|raises?|got)\b", text)
+    expected = re.search(r"\b(?:expect(?:ed)?|should|must|instead of)\b", text)
+    example = re.search(r"\b\w+\([^\n)]*\)|\b(?:input|given|when|using|calling|running|open|visit)\b|`[^`\n]+`", text)
+    return bool(observed and expected and example)
+
+
 class TriageService:
     def triage(self, *, issue_id: str, title: str, body: str) -> IssueTriageResult:
         text = f"{title}\n{body}".lower()
@@ -37,8 +55,8 @@ class TriageService:
         if len(text.strip()) < 40:
             missing_information.append("Describe the expected behavior and current behavior in more detail.")
 
-        if "steps to reproduce" not in text and any(term in text for term in BUG_TERMS):
-            missing_information.append("Add steps to reproduce the bug.")
+        if any(term in text for term in BUG_TERMS) and not _has_reproduction(text):
+            missing_information.append("Include a failing input or steps to reproduce, what happened and what you expected.")
 
         prompt_injection_detected = any(pattern in text for pattern in PROMPT_INJECTION_PATTERNS)
         if prompt_injection_detected:
@@ -79,6 +97,16 @@ class TriageService:
             confidence=self._confidence(risk_score=risk_score, missing_information=missing_information, prompt_injection_detected=prompt_injection_detected),
         )
 
+    def triage_check(self, *, issue_id: str, title: str, body: str) -> IssueTriageResult:
+        # Retain the same risk and missing-information gates. A failed job can
+        # reflect its environment, so no code defect or test is presumed here.
+        result = self.triage(issue_id=issue_id, title=title, body=body)
+        return result.model_copy(update={"acceptance_criteria": [
+            "Identify the failing step and record the revisions and conditions compared.",
+            "Describe the observed result or explain what prevented reproduction.",
+            "Record a finding or propose an edit with a check that covers the failure.",
+        ]})
+
     async def triage_with_model(
         self,
         db: AsyncSession,
@@ -116,12 +144,12 @@ class TriageService:
             return IssueType.SECURITY
         if any(term in text for term in DOC_TERMS):
             return IssueType.DOCS
+        if any(term in text for term in BUG_TERMS):
+            return IssueType.BUG
         if any(term in text for term in TEST_TERMS):
             return IssueType.TEST
         if any(term in text for term in REFACTOR_TERMS):
             return IssueType.REFACTOR
-        if any(term in text for term in BUG_TERMS):
-            return IssueType.BUG
         if any(term in text for term in FEATURE_TERMS):
             return IssueType.FEATURE
         return IssueType.QUESTION

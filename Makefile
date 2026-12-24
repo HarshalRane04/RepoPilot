@@ -9,18 +9,36 @@ API_KEY_ENV ?=
 BASE_URL ?=
 LOCAL_RUNTIME_SECRET_ENV = REPOPILOT_RUNTIME_SECRETS_KEY_PATH=.local/repopilot-secrets/runtime-secrets.key REPOPILOT_RUNTIME_SECRETS_STORE_PATH=.local/repopilot-secrets/runtime-secrets.json
 
-.PHONY: init-local-env start-local bootstrap up down logs migrate migration-verify api-test api-lint web-typecheck web-build ui-truth-guard sandbox-image ghcr-config ghcr-pull ghcr-up ghcr-start-local ghcr-down ghcr-logs ghcr-migrate configure-runtime-secrets eval-report provider-planning-eval provider-retrieval-eval provider-patch-eval provider-applied-patch-eval model-provider-smoke github-app-smoke github-oauth-smoke credential-smoke credential-smoke-strict source-boundary-manifest readiness-snapshot security-scanner-snapshot security-scanner-snapshot-strict release-gifs release-hygiene release-hygiene-strict deployment-validate deployment-validate-strict deployment-smoke deployment-smoke-strict release-verify
+.NOTPARALLEL: start-local ghcr-start-local
+.PHONY: dev web-test-image workspace-smoke connector-test connector-smoke connector-claude-smoke web-test init-local-env start-local bootstrap up down logs migrate migration-verify api-test api-lint web-typecheck web-build ui-truth-guard sandbox-image ghcr-config ghcr-pull ghcr-up ghcr-start-local ghcr-down ghcr-logs ghcr-migrate configure-runtime-secrets eval-report provider-planning-eval provider-retrieval-eval provider-patch-eval provider-applied-patch-eval model-provider-smoke github-app-smoke github-oauth-smoke credential-smoke credential-smoke-strict source-boundary-manifest readiness-snapshot security-scanner-snapshot security-scanner-snapshot-strict release-gifs release-hygiene release-hygiene-strict deployment-validate deployment-validate-strict deployment-smoke deployment-smoke-strict release-verify
 
 init-local-env:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/init_local_env.py
 
 start-local: init-local-env up migrate
-	@printf "\nRepoPilot local stack is ready.\n"
-	@printf "Dashboard: http://localhost:3001\n"
-	@printf "API health: http://localhost:8000/health\n"
-	@printf "API docs: http://localhost:8000/docs\n\n"
+	@$(PYTHON) scripts/workspace_smoke.py --api "$$($(COMPOSE) port api 8000)" --web "$$($(COMPOSE) port web 3000)"
+
+# Runs six workflows and keeps the synthetic tasks in the selected local stack.
+workspace-smoke:
+	@$(PYTHON) scripts/workspace_smoke.py --api "$$($(COMPOSE) port api 8000)" --web "$$($(COMPOSE) port web 3000)" --exercise
+
+connector-test:
+	npm ci --prefix integrations/mcp --ignore-scripts
+	npm test --prefix integrations/mcp
+
+# Requires a disposable local stack and installed connector dependencies.
+connector-smoke:
+	node integrations/mcp/tests/smoke.mjs "$$($(COMPOSE) port api 8000)"
+
+# Optional. Exercise the installed CLI with a local scripted Messages endpoint.
+connector-claude-smoke:
+	node integrations/mcp/tests/claude-smoke.mjs "$$($(COMPOSE) port api 8000)"
 
 bootstrap: start-local
+
+# Opt into hot reload while working on RepoPilot itself.
+dev:
+	$(MAKE) start-local COMPOSE="$(COMPOSE) -f docker-compose.yml -f docker-compose.dev.yml"
 
 up:
 	$(COMPOSE) up -d --build
@@ -32,39 +50,41 @@ logs:
 	$(COMPOSE) logs -f
 
 migrate:
-	$(COMPOSE) exec api alembic upgrade head
+	$(COMPOSE) exec -T api alembic upgrade head
 
 migration-verify:
-	$(COMPOSE) exec api python -m app.db.migration_verifier
+	$(COMPOSE) exec -T api python -m app.db.migration_verifier
 
-api-test:
-	$(COMPOSE) run --rm --no-deps \
-		-v "$(CURDIR):/workspace:ro" \
-		-w /workspace \
-		-e HOME=/tmp \
-		-e PYTHONDONTWRITEBYTECODE=1 \
-		-e PYTHONPYCACHEPREFIX=/tmp/pycache \
-		-e PYTHONPATH=/workspace:/workspace/apps/api:/workspace/packages/shared_contracts:/workspace/packages/evals:/workspace/packages/policy_engine:/workspace/packages/llm_client:/workspace/packages/github_client \
-		-e MODEL_PROVIDER=mock \
-		-e MODEL_NAME=mock-planner \
-		-e EMBEDDING_PROVIDER=mock \
-		-e EMBEDDING_MODEL=mock-embedding \
-		-e REPOPILOT_RUNTIME_SECRETS_KEY_PATH=/tmp/missing-runtime-secrets.key \
-		-e REPOPILOT_RUNTIME_SECRETS_STORE_PATH=/tmp/missing-runtime-secrets.json \
-		sandbox-runner pytest -p no:cacheprovider apps/api/tests
+# Unit tests should behave the same before and after local setup. Mount only their
+# inputs. Never pass the running stack's .env, secrets, shared volumes or socket.
+API_TEST_INPUTS := apps/api/app apps/api/tests apps/web/app packages services/sandbox_runner scripts .github/workflows Makefile ruff.toml
+API_TEST_INPUTS += .github/dependabot.yml apps/api/Dockerfile apps/web/Dockerfile apps/web/package-lock.json integrations/mcp/package-lock.json
+API_TEST_RUN = docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
+	$(foreach item,$(API_TEST_INPUTS),-v "$(CURDIR)/$(item):/workspace/$(item):ro") \
+	-e HOME=/tmp -e RUFF_CACHE_DIR=/tmp/ruff-cache \
+	-e PYTHONPATH=/workspace:/workspace/apps/api:/workspace/packages/shared_contracts:/workspace/packages/evals:/workspace/packages/policy_engine:/workspace/packages/llm_client:/workspace/packages/github_client \
+	repopilot-api:test
 
-api-lint:
-	$(COMPOSE) run --rm --no-deps \
-		-v "$(CURDIR):/workspace:ro" \
-		-w /workspace \
-		-e RUFF_CACHE_DIR=/tmp/ruff-cache \
-		sandbox-runner ruff check apps/api/app apps/api/tests packages services/sandbox_runner
+.PHONY: api-test-image
+api-test-image:
+	docker build -f services/sandbox_runner/Dockerfile -t repopilot-api:test .
 
-web-typecheck:
-	$(COMPOSE) exec web npm run typecheck
+api-test: api-test-image
+	$(API_TEST_RUN) pytest -p no:cacheprovider apps/api/tests
 
-# Build the production runner image without replacing the live development
-# server's shared `.next` volume.
+api-lint: api-test-image
+	$(API_TEST_RUN) ruff check apps/api/app apps/api/tests packages services/sandbox_runner scripts/check_codeql_output.py scripts/repopilot.py scripts/workspace_smoke.py scripts/agent_smoke.py scripts/workspace_benchmark.py
+
+web-test-image:
+	docker build --target development -t repopilot-web:test -f apps/web/Dockerfile .
+
+web-test: web-test-image
+	docker run --rm --network none repopilot-web:test npm test
+
+web-typecheck: web-test-image
+	docker run --rm --network none repopilot-web:test npm run typecheck
+
+# Build the production runner without replacing the live development server.
 web-build:
 	docker build --target runner -t repopilot-web:verify -f apps/web/Dockerfile .
 
@@ -84,10 +104,7 @@ ghcr-up: init-local-env
 	$(COMPOSE_GHCR) up -d
 
 ghcr-start-local: init-local-env ghcr-pull ghcr-up ghcr-migrate
-	@printf "\nRepoPilot GHCR stack is ready.\n"
-	@printf "Dashboard: http://localhost:3001\n"
-	@printf "API health: http://localhost:8000/health\n"
-	@printf "API docs: http://localhost:8000/docs\n\n"
+	@$(PYTHON) scripts/workspace_smoke.py --api "$$($(COMPOSE_GHCR) port api 8000)" --web "$$($(COMPOSE_GHCR) port web 3000)"
 
 ghcr-down:
 	$(COMPOSE_GHCR) down
@@ -96,7 +113,7 @@ ghcr-logs:
 	$(COMPOSE_GHCR) logs -f
 
 ghcr-migrate:
-	$(COMPOSE_GHCR) exec api alembic upgrade head
+	$(COMPOSE_GHCR) exec -T api alembic upgrade head
 
 configure-runtime-secrets:
 	PYTHONDONTWRITEBYTECODE=1 $(LOCAL_RUNTIME_SECRET_ENV) $(PYTHON) scripts/configure_runtime_secrets.py
@@ -159,9 +176,9 @@ deployment-validate-strict:
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/deployment_validate.py --json-out Docs/release-artifacts/deployment-validation.json --md-out Docs/release-artifacts/deployment-validation.md
 
 deployment-smoke:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/deployment_validate.py --check-runtime --json-out Docs/release-artifacts/deployment-runtime-smoke.json --md-out Docs/release-artifacts/deployment-runtime-smoke.md --allow-warnings --allow-failures
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/deployment_validate.py --check-runtime --api "$$($(COMPOSE) port api 8000)" --web "$$($(COMPOSE) port web 3000)" --json-out Docs/release-artifacts/deployment-runtime-smoke.json --md-out Docs/release-artifacts/deployment-runtime-smoke.md --allow-warnings --allow-failures
 
 deployment-smoke-strict:
-	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/deployment_validate.py --check-runtime --json-out Docs/release-artifacts/deployment-runtime-smoke.json --md-out Docs/release-artifacts/deployment-runtime-smoke.md
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/deployment_validate.py --check-runtime --api "$$($(COMPOSE) port api 8000)" --web "$$($(COMPOSE) port web 3000)" --json-out Docs/release-artifacts/deployment-runtime-smoke.json --md-out Docs/release-artifacts/deployment-runtime-smoke.md
 
 release-verify: source-boundary-manifest release-hygiene-strict ui-truth-guard credential-smoke-strict security-scanner-snapshot-strict deployment-validate-strict deployment-smoke-strict

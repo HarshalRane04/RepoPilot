@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "RepoPilot benchmark fixture definitions and local fixture verification helpers."
 requires-python = ">=3.12"
 dependencies = [
-  "cryptography>=48.0.1,<49",
+  "cryptography>=51.0.1,<52",
   "pydantic>=2.7,<3.0",
   "repopilot-contracts==0.1.0",
 ]

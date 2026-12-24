@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from scripts.deployment_validate import DeploymentValidator, render_markdown
 
 
@@ -166,7 +168,7 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 256
     volumes:
-      - agent_workspaces:/tmp/repopilot-agent-workspaces
+      - agent_workspaces:/tmp/repopilot-agent-workspaces:ro
       - sandbox_control:/run/repopilot-sandbox
 volumes:
   postgres_data:
@@ -223,6 +225,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     volumes:
+      - agent_workspaces:/tmp/repopilot-agent-workspaces:ro
       - sandbox_control:/run/repopilot-sandbox
 volumes:
   postgres_data:
@@ -333,63 +336,76 @@ def test_deployment_validator_requires_generated_evidence_directories(tmp_path: 
     assert any(finding.check == "generated_evidence_dir" and finding.target == "Docs/release-artifacts" for finding in report.findings)
 
 
-def test_deployment_validator_runtime_check_passes_when_local_urls_respond(tmp_path: Path, monkeypatch) -> None:
+def ready():
+    services = ("database", "schema", "redis", "worker", "sandbox", "repository_storage", "artifact_storage")
+    return {"status": "ready", "checks": dict.fromkeys(services, "ok")}
+
+
+def app_page(state="loaded", port=8000):
+    return (f'<body data-api-base="http://localhost:{port}">'
+            f'<main data-workspace-state="{state}"></main></body>').encode()
+
+
+def test_deployment_validator_checks_the_selected_compose_ports(tmp_path: Path, monkeypatch) -> None:
     write_valid_deployment_fixture(tmp_path)
-    requested_urls: list[str] = []
+    calls = []
 
-    def fake_run(command: list[str], capture_output: bool, check: bool, text: bool) -> SimpleNamespace:
-        requested_urls.append(command[-1])
-        assert "--max-time" in command
-        assert capture_output is True
-        assert check is False
-        assert text is True
-        return SimpleNamespace(returncode=0, stdout="200", stderr="")
+    def call(port, path, **kwargs):
+        calls.append((port, path))
+        return ready() if path == "/ready" else app_page(port=8012)
 
-    monkeypatch.setattr("scripts.deployment_validate.shutil.which", lambda name: "/usr/bin/curl")
-    monkeypatch.setattr("scripts.deployment_validate.subprocess.run", fake_run)
+    monkeypatch.setattr("scripts.deployment_validate.workspace_smoke.call", call)
+    report = DeploymentValidator(root=tmp_path, api=8012, web=3012).validate(check_runtime=True)
+    assert not report.failed and calls == [(8012, "/ready"), (3012, "/")]
+    assert "Loopback port 3012. Workspace loaded" in render_markdown(report)
 
+
+@pytest.mark.parametrize("error", [ConnectionRefusedError, TimeoutError])
+def test_deployment_validator_retries_transient_failures(tmp_path: Path, monkeypatch, error) -> None:
+    write_valid_deployment_fixture(tmp_path)
+    attempts = []
+    delays = []
+
+    def call(port, path, **kwargs):
+        attempts.append(port)
+        if path == "/ready" or attempts.count(port) == 1:
+            raise error
+        return app_page()
+
+    monkeypatch.setattr("scripts.deployment_validate.workspace_smoke.call", call)
+    monkeypatch.setattr("scripts.deployment_validate.time", SimpleNamespace(sleep=delays.append))
     report = DeploymentValidator(root=tmp_path).validate(check_runtime=True)
+    assert attempts == [8000, 8000, 8000, 3001, 3001] and delays == [2, 2, 2]
+    assert report.failed_count == 1
+    assert any(f.target == "api_ready" and error.__name__ in f.detail for f in report.findings)
 
-    assert report.failed is False
-    assert "http://127.0.0.1:8000/ready" in requested_urls
-    assert "http://127.0.0.1:3001/" in requested_urls
 
-
-def test_deployment_validator_runtime_check_reports_unreachable_local_url(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(("state", "port", "message"), [
+    ("unavailable", 8000, "INTERNAL_API_URL"),
+    ("loaded", 8011, "published API port"),
+])
+def test_deployment_validator_rejects_disconnected_web_200(tmp_path: Path, monkeypatch, state, port, message) -> None:
     write_valid_deployment_fixture(tmp_path)
 
-    def fake_run(command: list[str], capture_output: bool, check: bool, text: bool) -> SimpleNamespace:
-        return SimpleNamespace(returncode=7, stdout="000", stderr="connection refused")
+    def call(_port, path, **kwargs):
+        return ready() if path == "/ready" else app_page(state=state, port=port)
 
-    monkeypatch.setattr("scripts.deployment_validate.shutil.which", lambda name: "/usr/bin/curl")
-    monkeypatch.setattr("scripts.deployment_validate.subprocess.run", fake_run)
-
+    monkeypatch.setattr("scripts.deployment_validate.workspace_smoke.call", call)
+    monkeypatch.setattr("scripts.deployment_validate.time", SimpleNamespace(sleep=lambda _: None))
     report = DeploymentValidator(root=tmp_path).validate(check_runtime=True)
+    assert report.failed_count == 1
+    assert any(f.target == "web" and message in f.detail for f in report.findings)
 
-    assert report.failed is True
-    assert any(finding.check == "runtime_http" and finding.target == "api_ready" for finding in report.findings)
 
-
-def test_deployment_validator_runtime_check_reports_curl_timeout(tmp_path: Path, monkeypatch) -> None:
+def test_deployment_validator_requires_worker_in_readiness(tmp_path: Path, monkeypatch) -> None:
     write_valid_deployment_fixture(tmp_path)
+    response = ready()
+    del response["checks"]["worker"]
 
-    def fake_run(command: list[str], capture_output: bool, check: bool, text: bool) -> SimpleNamespace:
-        return SimpleNamespace(returncode=28, stdout="000", stderr="timed out")
+    def call(_port, path, **kwargs):
+        return response if path == "/ready" else app_page()
 
-    monkeypatch.setattr("scripts.deployment_validate.shutil.which", lambda name: "/usr/bin/curl")
-    monkeypatch.setattr("scripts.deployment_validate.subprocess.run", fake_run)
-
+    monkeypatch.setattr("scripts.deployment_validate.workspace_smoke.call", call)
+    monkeypatch.setattr("scripts.deployment_validate.time", SimpleNamespace(sleep=lambda _: None))
     report = DeploymentValidator(root=tmp_path).validate(check_runtime=True)
-
-    assert report.failed is True
-    assert any(finding.check == "runtime_http" and "timed out" in finding.detail for finding in report.findings)
-
-
-def test_deployment_validator_runtime_check_reports_missing_curl(tmp_path: Path, monkeypatch) -> None:
-    write_valid_deployment_fixture(tmp_path)
-    monkeypatch.setattr("scripts.deployment_validate.shutil.which", lambda name: None)
-
-    report = DeploymentValidator(root=tmp_path).validate(check_runtime=True)
-
-    assert report.failed is True
-    assert any(finding.check == "runtime_http" and "curl is required" in finding.detail for finding in report.findings)
+    assert report.failed_count == 1 and "Check worker" in render_markdown(report)

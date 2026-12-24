@@ -4,6 +4,7 @@ import re
 from pathlib import PurePosixPath
 from uuid import UUID
 
+import httpx
 from repopilot_contracts import (
     AgentRunState,
     DraftPullRequestRequest,
@@ -28,14 +29,23 @@ from app.db.models import (
     SecurityFinding,
     ValidationResult,
 )
+from app.services.evidence_state import validation_evidence_summary
 from app.services.audit import record_audit
+from app.services.auth import CurrentUser
+from app.services.review_evidence import (
+    require_complete_review, review_evidence, review_progress,
+)
+from app.services.review_patch import patch_for_review
 from app.services.github_app import GitHubApiClient, GitHubIntegrationError
 from app.services.planning import approved_plan_hash_matches, implementation_plan_from_db
 from app.services.runtime_secrets import effective_settings
+from app.services.source_identity import source_mode, verify_plan_source
 from app.services.security_envelope import redact_text, stable_json_hash
 from app.services.security_scanner import SecurityScanner
 from app.services.state_machine import transition_run
-from app.services.workspace_evidence import is_sensitive_workspace_path, isolated_workspace, workspace_diff_payload
+from app.services.workspace_evidence import (
+    is_sensitive_workspace_path, isolated_workspace, load_baseline, snapshot_diff, workspace_snapshot,
+)
 
 
 class DraftPullRequestService:
@@ -45,10 +55,14 @@ class DraftPullRequestService:
         *,
         run_id: UUID,
         request: DraftPullRequestRequest | None = None,
+        allow_github_write: bool = False,
+        reviewer: CurrentUser | None = None,
     ) -> DraftPullRequestResult:
-        run = await db.get(AgentRun, run_id)
+        run = await db.get(AgentRun, run_id, with_for_update=True, populate_existing=True)
         if run is None:
             raise ValueError(f"Agent run not found: {run_id}")
+        if run.state in {"CANCELLED", "REJECTED", "FAILED"}:
+            raise ValueError("This run has already stopped.")
         if run.plan_id is None:
             raise ValueError("Run has no approved plan.")
         plan = await db.get(Plan, run.plan_id)
@@ -62,6 +76,16 @@ class DraftPullRequestService:
         if not await self._has_passed_validation(db, run_id=run.id, patch_hash=patch_hash):
             raise ValueError("Run cannot open a draft PR without passing validation evidence for the current patch.")
 
+        if "source" in plan.plan_json:
+            suite = await db.scalar(
+                select(AgentStep.id).where(
+                    AgentStep.run_id == run.id, AgentStep.step_name == "VALIDATION_COMPLETE",
+                    AgentStep.status == "succeeded", AgentStep.output_json["patch_hash"].as_string() == patch_hash,
+                ).limit(1)
+            )
+            if not suite:
+                raise ValueError("Run every approved validation command before opening a draft.")
+            await verify_plan_source(db, plan)
         await self._ensure_security_scan(db, run_id=run.id, patch_hash=patch_hash)
         blocking_findings = await self._blocking_security_findings(db, run_id=run.id, patch_hash=patch_hash)
         if blocking_findings:
@@ -81,7 +105,22 @@ class DraftPullRequestService:
         title = request.title or self._default_title(issue=issue)
         real_write_evidence: dict[str, object] = {}
         runtime_settings = effective_settings(settings)
+        if request.confirmed_patch_hash and not runtime_settings.github_writes_enabled:
+            raise ValueError("GitHub writes are disabled. No PR was published.")
         if runtime_settings.github_writes_enabled:
+            if (
+                not allow_github_write or not reviewer or run.state != "PUBLISH_REVIEW"
+                or request.confirmed_patch_hash != patch_hash
+            ):
+                raise ValueError("Review and explicitly confirm the current checked patch before publishing a draft.")
+            patch = await patch_for_review(db, run, plan)
+            progress = await review_progress(db, run, reviewer, patch_hash)
+            proof = await review_evidence(db, run, patch_hash, plan)
+            require_complete_review(patch, patch_hash, progress, proof)
+            await record_audit(
+                db, actor_type="user", actor_id=reviewer.username, action="draft_pr.confirmed",
+                entity_type="agent_run", entity_id=str(run.id), metadata={"patch_hash": patch_hash},
+            )
             real_write_evidence = await self._write_real_github_pr(
                 db,
                 run=run,
@@ -106,16 +145,31 @@ class DraftPullRequestService:
         db.add(branch)
         await db.flush()
 
-        pr_number = (await db.scalar(select(func.count()).select_from(PullRequest)) or 0) + 1
-        if real_write_evidence.get("pr_number"):
-            pr_number = int(real_write_evidence["pr_number"])
+        if real_write_evidence:
+            stored_number = int(real_write_evidence["pr_number"])
+        else:
+            # Local records have their own number space. Lock the repository so
+            # two workers finishing together cannot choose the same number.
+            repo_id = repository.id if repository else None
+            if repo_id:
+                await db.execute(select(Repository.id).where(Repository.id == repo_id).with_for_update())
+            # Older versions used positive numbers for local records.
+            largest = await db.scalar(
+                select(func.max(func.abs(PullRequest.pr_number))).where(
+                    PullRequest.repository_id == repo_id, PullRequest.url.startswith("local://")
+                )
+            )
+            stored_number = -(largest or 0) - 1
+        pr_number = abs(stored_number)
+        # A connected repository in read-only mode still produces a local record.
+        local = not real_write_evidence
         pr = PullRequest(
             run_id=run.id,
             repository_id=repository.id if repository else None,
-            pr_number=pr_number,
+            pr_number=stored_number,
             url=str(real_write_evidence.get("url") or self._pr_url(repository=repository, pr_number=pr_number)),
             status="draft",
-            ci_status="pending",
+            ci_status=None if local else "pending",
             risk_score=issue.risk_score if issue else 0,
         )
         db.add(pr)
@@ -124,7 +178,7 @@ class DraftPullRequestService:
             run=run,
             next_state=AgentRunState.OPEN_DRAFT_PR,
             actor_type="agent",
-            reason="Opening draft PR after validation and security gates.",
+            reason="Saving a local review after checks passed." if local else "Recording the GitHub draft after checks passed.",
             metadata={"github_writes_enabled": runtime_settings.github_writes_enabled, "pr_number": pr_number},
         )
         db.add(
@@ -147,9 +201,9 @@ class DraftPullRequestService:
         await transition_run(
             db,
             run=run,
-            next_state=AgentRunState.WAIT_FOR_CI,
+            next_state=AgentRunState.LOCAL_REVIEW if local else AgentRunState.WAIT_FOR_CI,
             actor_type="agent",
-            reason="Draft PR is waiting for CI evidence.",
+            reason="Local patch is ready for human review." if local else "Draft PR is waiting for CI evidence.",
             metadata={"pr_number": pr_number, "url": pr.url},
         )
         await record_audit(
@@ -170,25 +224,20 @@ class DraftPullRequestService:
         result = await db.execute(
             select(AgentStep).where(AgentStep.run_id == run_id, AgentStep.step_name == AgentRunState.RUN_SECURITY_CHECKS.value)
         )
-        current_scan = next(
-            (
-                step
-                for step in result.scalars().all()
-                if isinstance(step.output_json, dict)
-                and step.output_json.get("patch_hash") == patch_hash
-                and step.status == "succeeded"
-            ),
-            None,
-        )
+        scans = [step for step in result.scalars().all()
+                 if isinstance(step.output_json, dict) and step.output_json.get("patch_hash") == patch_hash
+                 and "scanned_files" in step.output_json]
+        current_scan = max(scans, key=lambda step: step.created_at, default=None)
+        if current_scan and (current_scan.status != "succeeded" or current_scan.output_json.get("status") != "passed"):
+            raise ValueError("The current patch requires a passing security scan.")
         if current_scan is None:
-            await SecurityScanner().scan_run(db, run_id=run_id, request=SecurityScanRequest())
+            result = await SecurityScanner().scan_run(db, run_id=run_id, request=SecurityScanRequest())
+            if result.status.value != "passed":
+                raise ValueError("The current patch requires a passing security scan.")
 
     async def _has_passed_validation(self, db: AsyncSession, *, run_id: UUID, patch_hash: str) -> bool:
         result = await db.execute(select(ValidationResult).where(ValidationResult.run_id == run_id))
-        return any(
-            validation.status == "passed" and validation.patch_hash == patch_hash
-            for validation in result.scalars().all()
-        )
+        return validation_evidence_summary(result.scalars().all(), patch_hash=patch_hash)["status"] == "passed"
 
     async def _blocking_security_findings(
         self,
@@ -258,6 +307,9 @@ class DraftPullRequestService:
         installation = await db.get(Installation, repository.installation_id)
         if installation is None:
             raise ValueError("Real GitHub PR creation requires a linked GitHub App installation.")
+        if source_mode(installation.github_installation_id) == "local":
+            raise ValueError("Local snapshots cannot publish to GitHub.")
+        await verify_plan_source(db, plan)
         if installation.github_installation_id.startswith("oauth:"):
             raise ValueError(
                 "Real GitHub PR creation requires the GitHub App to be installed on this repository; "
@@ -267,57 +319,67 @@ class DraftPullRequestService:
         if not patch_payload or patch_payload.get("patch_hash") != patch_hash:
             raise ValueError("Real GitHub PR creation requires the latest validated patch hash.")
 
+        target = {
+            "installation_id": installation.github_installation_id,
+            "owner": repository.owner,
+            "repo": repository.name,
+        }
+        source = plan.plan_json.get("source") or {}
+        base_sha = source.get("commit_sha")
+        if (
+            not self._looks_like_commit_sha(base_sha) or base_sha != repository.last_indexed_sha
+            or source.get("repository_id") != str(repository.id)
+            or (request.base_branch and request.base_branch != repository.default_branch)
+        ):
+            raise ValueError("Refresh the plan against the current default branch before publishing.")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*", request.branch_prefix):
+            raise ValueError("Use letters, digits, underscores, slashes or hyphens for the branch prefix.")
+        changed_files = self._changed_file_contents(patch_payload, run_id=run.id)
         client = GitHubApiClient()
         try:
-            base_sha = repository.last_indexed_sha if self._looks_like_commit_sha(repository.last_indexed_sha) else None
-            if base_sha is None:
-                base_sha = await client.get_ref_sha(
+            latest = await client.get_ref_sha(**target, branch=repository.default_branch)
+            if latest != base_sha:
+                raise ValueError("The GitHub base branch moved. Re-index and review a fresh plan before publishing.")
+            head_sha, reused = await client.publish_patch_branch(
+                **target, branch_name=branch_name, parent_sha=base_sha,
+                message=f"RepoPilot: {issue.title}\n\nRepoPilot-Run: {run.id}\nRepoPilot-Patch: {patch_hash}",
+                changed_files=changed_files,
+            )
+            prior = await client.find_branch_pull(**target, branch_name=branch_name) if reused else None
+            pr_payload = prior or await client.open_pull_request(
+                **target, branch_name=branch_name, base_branch=repository.default_branch, title=title, body=body, draft=True,
+            )
+            base = pr_payload.get("base") or {}
+            head = pr_payload.get("head") or {}
+            number = pr_payload.get("number")
+            expected = f"https://github.com/{repository.owner}/{repository.name}/pull/{number}"
+            if (
+                not isinstance(number, int) or number <= 0 or pr_payload.get("state") != "open"
+                or not pr_payload.get("draft") or base.get("ref") != repository.default_branch
+                or base.get("sha") != base_sha or head.get("sha") != head_sha or head.get("ref") != branch_name
+                or str(pr_payload.get("html_url")).lower() != expected.lower()
+            ):
+                raise ValueError("GitHub's PR no longer matches the reviewed draft. Inspect the branch on GitHub.")
+        except (GitHubIntegrationError, httpx.HTTPError) as exc:
+            raise ValueError(
+                f"Could not confirm the GitHub draft. Check access and branch {branch_name}. "
+                "Retrying reuses only an identical branch and draft."
+            ) from exc
+
+        issue_comment_posted = request.comment_on_issue and issue.number > 0 and not prior
+        issue_comment_error: str | None = None
+        try:
+            if issue_comment_posted:
+                await client.comment_issue(
                     installation_id=installation.github_installation_id,
                     owner=repository.owner,
                     repo=repository.name,
-                    branch=repository.default_branch,
+                    issue_number=issue.number,
+                    body=f"RepoPilot opened draft PR #{pr_payload.get('number')} with validation and security evidence.",
                 )
-            await client.create_branch(
-                installation_id=installation.github_installation_id,
-                owner=repository.owner,
-                repo=repository.name,
-                branch_name=branch_name,
-                base_sha=base_sha,
-            )
-            head_sha = await client.commit_patch(
-                installation_id=installation.github_installation_id,
-                owner=repository.owner,
-                repo=repository.name,
-                branch_name=branch_name,
-                message=f"RepoPilot: {issue.title}",
-                changed_files=self._changed_file_contents(patch_payload, run_id=run.id),
-            )
-            pr_payload = await client.open_pull_request(
-                installation_id=installation.github_installation_id,
-                owner=repository.owner,
-                repo=repository.name,
-                branch_name=branch_name,
-                base_branch=request.base_branch or repository.default_branch,
-                title=title,
-                body=body,
-                draft=True,
-            )
-        except GitHubIntegrationError as exc:
-            raise ValueError(f"Real GitHub PR creation failed: {exc}") from exc
-
-        issue_comment_posted = True
-        issue_comment_error: str | None = None
-        try:
-            await client.comment_issue(
-                installation_id=installation.github_installation_id,
-                owner=repository.owner,
-                repo=repository.name,
-                issue_number=issue.number,
-                body=f"RepoPilot opened draft PR #{pr_payload.get('number')} with validation and security evidence.",
-            )
-        except GitHubIntegrationError as exc:
+        except (GitHubIntegrationError, httpx.HTTPError) as exc:
             issue_comment_posted = False
-            issue_comment_error = redact_text(str(exc))[:300]
+            issue_comment_error = f"GitHub comment unavailable ({type(exc).__name__})."
             await record_audit(
                 db,
                 actor_type="system",
@@ -333,7 +395,8 @@ class DraftPullRequestService:
             "pr_number": pr_payload.get("number"),
             "url": pr_payload.get("html_url") or pr_payload.get("url"),
             "patch_hash": patch_hash,
-            "body_hash": body_hash,
+            "body_hash": self._body_hash(pr_payload.get("body") or body) if prior else body_hash,
+            "recovered_existing_draft": bool(prior),
             "issue_comment_posted": issue_comment_posted,
             "issue_comment_error": issue_comment_error,
         }
@@ -348,10 +411,13 @@ class DraftPullRequestService:
         run_id: UUID,
     ) -> list[dict[str, str | None]]:
         workspace = isolated_workspace(run_id, str(patch_payload.get("working_workspace_path") or ""))
-        current_diff = workspace_diff_payload(workspace)
+        current = workspace_snapshot(workspace)
+        current_diff = snapshot_diff(load_baseline(workspace), current)
         expected_patch_hash = str(patch_payload.get("patch_hash") or "")
         if not expected_patch_hash or current_diff.get("patch_hash") != expected_patch_hash:
             raise ValueError("Run workspace changed after validation; generate and validate a fresh patch before GitHub writes.")
+        if current_diff["truncated"] or ("diff" in patch_payload and patch_payload["diff"] != current_diff["diff"]):
+            raise ValueError("Cannot publish an incomplete patch or a diff that differs from the reviewed artifact.")
         expected_paths = {
             str(change.get("path") or "")
             for change in patch_payload.get("changed_files", [])
@@ -381,19 +447,15 @@ class DraftPullRequestService:
             candidate = unresolved.resolve(strict=False)
             if candidate != workspace and not candidate.is_relative_to(workspace):
                 raise ValueError(f"Validated patch path escaped the run workspace: {path}")
-            if not candidate.exists():
+            entry = current.get(path)
+            if entry is None:
+                if candidate.exists() or change.get("change_type") != "delete":
+                    raise ValueError("The validated file is no longer available.")
                 changed_files.append({"path": relative.as_posix(), "content": None, "mode": "100644"})
                 continue
-            if not candidate.is_file() or candidate.is_symlink():
-                raise ValueError(f"Validated patch path is not a regular file: {path}")
-            if candidate.stat().st_size > 2_000_000:
-                raise ValueError(f"Validated patch file exceeds the GitHub write size limit: {path}")
-            try:
-                content = candidate.read_text(encoding="utf-8")
-            except UnicodeDecodeError as exc:
-                raise ValueError(f"Binary GitHub writes are not supported by this patch workflow: {path}") from exc
-            mode = "100755" if candidate.stat().st_mode & 0o111 else "100644"
-            changed_files.append({"path": relative.as_posix(), "content": content, "mode": mode})
+            if "content" not in entry or not candidate.is_file():
+                raise ValueError("Only reviewed text files can be published.")
+            changed_files.append({"path": path, "content": entry["content"], "mode": entry["mode"]})
         if not changed_files:
             raise ValueError("Real GitHub PR creation requires changed files in the latest patch payload.")
         return changed_files
@@ -533,7 +595,7 @@ class DraftPullRequestService:
         return collapsed if len(collapsed) <= limit else f"{collapsed[: limit - 1]}..."
 
     def _branch_name(self, *, request: DraftPullRequestRequest, issue: Issue | None, run: AgentRun) -> str:
-        issue_part = str(issue.number) if issue else "run"
+        issue_part = (f"t{abs(issue.number)}" if issue.number < 0 else str(issue.number)) if issue else "run"
         title_part = self._slug(issue.title if issue else "agent-run")
         return f"{request.branch_prefix}/{issue_part}-{title_part}-{str(run.id)[:8]}"
 
@@ -551,7 +613,7 @@ class DraftPullRequestService:
         return DraftPullRequestResult(
             pr_id=str(pr.id),
             run_id=str(pr.run_id),
-            pr_number=pr.pr_number,
+            pr_number=abs(pr.pr_number),
             url=pr.url,
             pr_mode="real_github" if is_real_github_pr else "local_record",
             is_local_record=not is_real_github_pr,

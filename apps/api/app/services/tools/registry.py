@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import re
 import shutil
@@ -43,6 +44,7 @@ from app.services.github_app import GitHubApiClient, GitHubIntegrationError
 from app.services.observability import ObservabilityService
 from app.services.planning import PlanningService, approved_plan_hash_matches, implementation_plan_from_db
 from app.services.policy import PolicyEngine
+from app.services.line_edits import LineEdit, replace_lines
 from app.services.repo_indexer import RepositoryIndexer
 from app.services.runtime_secrets import effective_settings
 from app.services.sandbox import SandboxRunner
@@ -50,6 +52,7 @@ from app.services.security_envelope import redact_data, redact_text, stable_json
 from app.services.security_scanner import SecurityScanner
 from app.services.state_machine import next_states, transition_run
 from app.services.triage import TriageService
+from app.services.validation import normalize_command
 from app.services.workspace_evidence import (
     IGNORED_TOOL_DIRS,
     MAX_READ_BYTES,
@@ -164,6 +167,7 @@ class ApplyPatchInput(WorkspacePathInput):
 
 
 class WriteFileInput(WorkspacePathInput):
+    create_only: bool = False
     path: str = Field(description="Repository-relative path already approved by the implementation plan.")
     content: str = Field(
         max_length=1_000_000,
@@ -172,6 +176,7 @@ class WriteFileInput(WorkspacePathInput):
 
 
 class ReplaceTextInput(WorkspacePathInput):
+    first_line: int | None = Field(default=None, ge=1, le=1_000_000, strict=True)
     path: str = Field(description="Repository-relative path already approved by the implementation plan.")
     old_text: str = Field(
         min_length=1,
@@ -366,7 +371,7 @@ class ToolExecutor:
     async def execute(self, db: AsyncSession, *, request: ToolCallRequest) -> ToolCallResult:
         started = time.monotonic()
         spec = self.registry.get(request.tool_name)
-        run = await db.get(AgentRun, request.run_id)
+        run = await db.get(AgentRun, request.run_id, populate_existing=True)
         if run is None:
             return ToolCallResult(
                 tool_name=request.tool_name,
@@ -479,6 +484,8 @@ class ToolExecutor:
         run: AgentRun,
         request: ToolCallRequest | None = None,
     ) -> str | None:
+        if run.state == "CANCELLED" and definition.permission != ToolPermissionTier.READ:
+            return "The run was stopped."
         if not definition.enabled:
             return definition.disabled_reason or "Tool is disabled."
         if definition.requires_github_write_mode and not effective_settings(settings).github_writes_enabled:
@@ -534,6 +541,7 @@ class ToolExecutor:
             AgentStep(
                 run_id=run.id,
                 step_name=f"TOOL_CALL:{request.tool_name}",
+                latency_ms=result.duration_ms,
                 output_json=step_output,
                 status=result.status.value,
             )
@@ -750,17 +758,20 @@ async def _workspace_create_run_copy(_db: AsyncSession, request: ToolCallRequest
         raise ToolBlocked("Payload run_id must match the tool-call run_id.")
     source = _repository_workspace(args.source_workspace)
     target = WORKSPACE_ROOT / str(request.run_id)
-    if target.exists():
-        shutil.rmtree(target)
-    shutil.copytree(source, target, ignore=_copy_ignore)
-    _write_baseline(target)
+    def copy() -> None:
+        if target.exists():
+            shutil.rmtree(target)
+        shutil.copytree(source, target, ignore=_copy_ignore)
+        _write_baseline(target)
+
+    await asyncio.to_thread(copy)
     return {"source_workspace": str(source), "working_workspace_path": str(target)}
 
 
 async def _workspace_diff(_db: AsyncSession, request: ToolCallRequest, payload: BaseModel) -> dict[str, Any]:
     args = _cast(payload, WorkspacePathInput)
     workspace = _isolated_workspace(request.run_id, args.workspace_path)
-    return _workspace_diff_payload(workspace)
+    return await asyncio.to_thread(_workspace_diff_payload, workspace)
 
 
 async def _workspace_apply_patch(db: AsyncSession, request: ToolCallRequest, payload: BaseModel) -> dict[str, Any]:
@@ -775,7 +786,8 @@ async def _workspace_apply_patch(db: AsyncSession, request: ToolCallRequest, pay
         _assert_safe_write_path(workspace, rel)
         await _assert_plan_allows_write_path(db, run_id=request.run_id, relative_path=rel)
 
-    completed = subprocess.run(
+    completed = await asyncio.to_thread(
+        subprocess.run,
         ["git", "apply", "--whitespace=nowarn", "-"],
         cwd=workspace,
         input=args.diff,
@@ -786,7 +798,7 @@ async def _workspace_apply_patch(db: AsyncSession, request: ToolCallRequest, pay
     )
     if completed.returncode != 0:
         raise ToolBlocked(f"git apply failed: {completed.stderr[-1000:]}")
-    diff_payload = _workspace_diff_payload(workspace)
+    diff_payload = await asyncio.to_thread(_workspace_diff_payload, workspace)
     actual_paths = {
         str(change.get("path") or "")
         for change in diff_payload.get("changed_files", [])
@@ -799,7 +811,8 @@ async def _workspace_apply_patch(db: AsyncSession, request: ToolCallRequest, pay
             _assert_safe_write_path(workspace, rel)
             await _assert_plan_allows_write_path(db, run_id=request.run_id, relative_path=rel)
     except ToolBlocked:
-        reversed_patch = subprocess.run(
+        reversed_patch = await asyncio.to_thread(
+            subprocess.run,
             ["git", "apply", "--reverse", "--whitespace=nowarn", "-"],
             cwd=workspace,
             input=args.diff,
@@ -822,7 +835,11 @@ async def _workspace_write_file(db: AsyncSession, request: ToolCallRequest, payl
     path = _assert_safe_write_path(workspace, args.path)
     await _assert_plan_allows_write_path(db, run_id=request.run_id, relative_path=path.relative_to(workspace).as_posix())
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(args.content, encoding="utf-8")
+    try:
+        with path.open("x" if args.create_only else "w", encoding="utf-8") as output:
+            output.write(args.content)
+    except FileExistsError:
+        raise ValueError("This file exists. Use a unique replacement to preserve the rest of the file.") from None
     return {"path": path.relative_to(workspace).as_posix(), "bytes_written": len(args.content.encode("utf-8"))}
 
 
@@ -833,11 +850,24 @@ async def _workspace_replace_text(db: AsyncSession, request: ToolCallRequest, pa
     await _assert_plan_allows_write_path(db, run_id=request.run_id, relative_path=path.relative_to(workspace).as_posix())
     if not path.is_file():
         raise ToolBlocked(f"File not found: {args.path}")
-    text = path.read_text(encoding="utf-8")
-    count = text.count(args.old_text)
+    text = path.read_bytes().decode("utf-8")
+    if args.first_line is not None:
+        edit = LineEdit(path=args.path, start_line=args.first_line,
+                        end_line=args.first_line + args.old_text.count("\n"), replacement=args.new_text)
+        updated = replace_lines(text, edit, expected=args.old_text)
+        path.write_bytes(updated.encode("utf-8"))
+        return {"path": args.path, "replacements": 1, "start_line": edit.start_line, "end_line": edit.end_line}
+    # File snippets use LF. Preserve the existing file's line endings on disk.
+    crlf = "\r\n" in text and "\n" not in text.replace("\r\n", "")
+    old, new = args.old_text, args.new_text
+    if crlf:
+        old, new = (value.replace("\r\n", "\n").replace("\n", "\r\n") for value in (old, new))
+    count = text.count(old)
     if count != 1:
-        raise ToolBlocked(f"Expected exactly one match for old_text, found {count}.")
-    path.write_text(text.replace(args.old_text, args.new_text, 1), encoding="utf-8")
+        raise ValueError(f"Expected exactly one match for old_text, found {count}. Copy a unique excerpt from the current file.")
+    if old == new:
+        raise ValueError("Provide a replacement that changes the selected text.")
+    path.write_bytes(text.replace(old, new, 1).encode("utf-8"))
     return {"path": path.relative_to(workspace).as_posix(), "replacements": 1}
 
 
@@ -848,7 +878,7 @@ async def _workspace_discard(_db: AsyncSession, request: ToolCallRequest, payloa
     target = WORKSPACE_ROOT / str(request.run_id)
     if not target.exists():
         return {"discarded": False, "workspace_path": str(target)}
-    shutil.rmtree(target)
+    await asyncio.to_thread(shutil.rmtree, target)
     return {"discarded": True, "workspace_path": str(target)}
 
 
@@ -1082,7 +1112,20 @@ async def _run_validation_command(
     patch_hash: str | None,
     timeout_seconds: int,
 ) -> dict[str, Any]:
-    command = _normalize_validation_command(command)
+    command = normalize_command(command)
+
+    async def waiting(attempt: int) -> bool:
+        run = await db.get(AgentRun, request.run_id, populate_existing=True)
+        if not run or run.state == "CANCELLED":
+            return False
+        if attempt == 1:
+            db.add(AgentStep(
+                run_id=request.run_id, step_name="SANDBOX_WAIT", status="queued",
+                output_json={"reason": "Sandbox in use. Retrying automatically.", "command": command},
+            ))
+        await db.commit()
+        return True
+
     result = await SandboxRunner().run_command_async(
         SandboxCommandRequest(
             workspace_path=workspace_path,
@@ -1091,6 +1134,7 @@ async def _run_validation_command(
             timeout_seconds=timeout_seconds,
         ),
         run_id=request.run_id,
+        on_wait=waiting,
     )
     _persist_validation_result(
         db,
@@ -1115,17 +1159,8 @@ async def _plan_command(db: AsyncSession, *, run_id: UUID, fallback: str) -> str
         if plan:
             implementation_plan = implementation_plan_from_db(plan)
             if implementation_plan.commands_to_run:
-                return _normalize_validation_command(implementation_plan.commands_to_run[0])
+                return normalize_command(implementation_plan.commands_to_run[0])
     return fallback
-
-
-def _normalize_validation_command(command: str) -> str:
-    normalized = " ".join(command.split())
-    if normalized == "pytest" or normalized.startswith("pytest "):
-        return f"python -m {normalized}"
-    if normalized == "python3 -m pytest" or normalized.startswith("python3 -m pytest "):
-        return f"python{normalized.removeprefix('python3')}"
-    return normalized
 
 
 def _persist_validation_result(
@@ -1264,25 +1299,10 @@ async def _assert_plan_allows_write_path(db: AsyncSession, *, run_id: UUID, rela
         raise ToolBlocked("Write requires a current approved plan hash.", block_type=ToolBlockType.APPROVAL_REQUIRED)
     implementation_plan = implementation_plan_from_db(plan)
     rel = PurePosixPath(relative_path.replace("\\", "/")).as_posix()
-    file_targets = {_plan_workspace_relative_path(path) for path in implementation_plan.files_to_modify}
-    test_targets = {_plan_workspace_relative_path(path) for path in implementation_plan.tests_to_add}
-    if rel in file_targets or rel in test_targets:
-        return
-    for target in test_targets:
-        if _looks_like_directory_target(target) and rel.startswith(f"{target.rstrip('/')}/"):
-            return
-    raise ToolBlocked(f"Write path is not approved by the plan: {rel}", block_type=ToolBlockType.POLICY_DENIED)
-
-
-def _plan_workspace_relative_path(path: str) -> str:
-    normalized = PurePosixPath(path.replace("\\", "/"))
-    return normalized.as_posix().rstrip("/")
-
-
-def _looks_like_directory_target(path: str) -> bool:
-    if not path:
-        return False
-    return path.endswith("/") or PurePosixPath(path).suffix == ""
+    # An old directory-shaped plan must not grant write access to every test.
+    targets = implementation_plan.files_to_modify + implementation_plan.tests_to_add
+    if rel not in targets or not PolicyEngine.is_file_target(rel):
+        raise ToolBlocked(f"Write path is not approved by the plan: {rel}", block_type=ToolBlockType.POLICY_DENIED)
 
 
 def _copy_ignore(_directory: str, names: list[str]) -> set[str]:
@@ -1291,7 +1311,7 @@ def _copy_ignore(_directory: str, names: list[str]) -> set[str]:
 
 def _is_test_file(path: str) -> bool:
     lowered = path.lower()
-    return "/test" in lowered or lowered.startswith("test") or ".test." in lowered or ".spec." in lowered or lowered.endswith("_test.py")
+    return "/test" in lowered or lowered.startswith("test") or ".test." in lowered or ".spec." in lowered or lowered.endswith(("_test.py", "_test.go"))
 
 
 def _framework_hints(corpus: str) -> list[str]:
@@ -1310,7 +1330,7 @@ def _framework_hints(corpus: str) -> list[str]:
 def _diff_paths(diff: str) -> set[str]:
     paths: set[str] = set()
     for line in diff.splitlines():
-        if line.startswith("+++ b/") or line.startswith("--- a/"):
+        if line.startswith(("+++ b/", "--- a/")):
             path = line[6:]
             if path and path != "/dev/null":
                 paths.add(path)

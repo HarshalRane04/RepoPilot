@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -72,12 +72,12 @@ jobs:
       ENABLE_OTEL: "false"
       PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/apps/api:${{ github.workspace }}/packages/shared_contracts:${{ github.workspace }}/packages/evals:${{ github.workspace }}/packages/policy_engine:${{ github.workspace }}/packages/llm_client:${{ github.workspace }}/packages/github_client
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install API dependencies
-        run: pip install -r apps/api/requirements.txt
+        run: python -m pip install -r requirements.txt
       - name: Import API app
         run: python -c "from app.main import app; print(app.title)"
         working-directory: apps/api
@@ -94,7 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -141,7 +141,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -165,7 +165,7 @@ jobs:
             --md-out /tmp/repopilot-scanner-posture/security-scanner-snapshot.md \
             --allow-warnings
       - name: Upload scanner posture evidence
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: security-scanner-posture-${{ github.run_id }}
           path: /tmp/repopilot-scanner-posture/
@@ -175,7 +175,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
@@ -184,14 +184,56 @@ jobs:
       - name: Install web dependencies
         run: npm ci
         working-directory: apps/web
-      - name: Typecheck web
-        run: npm run typecheck
+      - name: Typecheck, test and build the production web app
         working-directory: apps/web
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+          REPOPILOT_STANDALONE: "1"
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
 
   sandbox-image:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - name: Build sandbox image
-        run: docker build -t repopilot-sandbox:local -f services/sandbox_runner/Dockerfile .
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: integrations/mcp/package-lock.json
+      - name: Test the local agent connector over stdio
+        run: make connector-test
+      - name: Fetch Postgres and Redis images with bounded retries
+        run: |
+          set -euo pipefail
+          make init-local-env
+          for delay in 5 10; do
+            if docker compose pull --policy missing postgres redis; then
+              exit 0
+            fi
+            echo "Image download failed. Retrying in ${delay}s."
+            sleep "$delay"
+          done
+          docker compose pull --policy missing postgres redis
+      - name: Build isolated sandbox, start workers and migrate an empty database
+        run: make start-local
+      - name: Exercise Python and Node tasks through local review and patch replay
+        run: make workspace-smoke
+      - name: Exercise task link, scoped MCP proposal, approval and regression comparison
+        run: make connector-smoke
+      - name: Exercise agent calls, denied scope, failing checks and cancellation with a scripted provider
+        run: |
+          docker compose -f docker-compose.yml -f tests/agent_flow/compose.yml up -d --no-deps --wait api worker
+          python3 scripts/agent_smoke.py --api "$(docker compose port api 8000)"
+      - name: Show service status
+        if: failure()
+        run: docker compose ps -a
+      - name: Dispose of test data
+        if: always()
+        run: docker compose down --volumes

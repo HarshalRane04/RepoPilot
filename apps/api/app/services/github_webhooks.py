@@ -77,6 +77,7 @@ class NormalizedWorkflowRunEvent:
     log_excerpt: str
     sender_login: str
     workflow_run_id: int | None = None
+    head_sha: str | None = None
 
 
 class GitHubEventNormalizer:
@@ -177,7 +178,6 @@ class GitHubEventNormalizer:
                 "repository.name": repository.get("name"),
                 "repository.owner.login": owner.get("login"),
                 "workflow_run.name": workflow_run.get("name"),
-                "workflow_run.conclusion": workflow_run.get("conclusion"),
             }.items()
             if value in (None, "")
         ]
@@ -192,7 +192,8 @@ class GitHubEventNormalizer:
             repository_name=str(repository["name"]),
             default_branch=str(repository.get("default_branch") or "main"),
             workflow_name=str(workflow_run["name"]),
-            conclusion=str(workflow_run["conclusion"]),
+            conclusion=str(workflow_run.get("conclusion") or "pending"),
+            head_sha=workflow_run.get("head_sha"),
             pull_request_number=pr_number,
             log_excerpt=str(workflow_run.get("display_title") or workflow_run.get("html_url") or ""),
             sender_login=str(sender.get("login") or "unknown"),
@@ -250,6 +251,7 @@ class GitHubEventNormalizer:
             log_excerpt=str(output.get("summary") or check_payload.get("html_url") or ""),
             sender_login=str(sender.get("login") or "unknown"),
             workflow_run_id=None,
+            head_sha=check_payload.get("head_sha"),
         )
 
     def normalize(
@@ -261,6 +263,15 @@ class GitHubEventNormalizer:
             return self.normalize_issue_event(payload)
         if event_type == "issue_comment":
             return self.normalize_issue_comment_event(payload)
+        if event_type == "pull_request":
+            if payload.get("action") not in {"synchronize", "closed", "reopened", "ready_for_review", "converted_to_draft"}:
+                raise UnsupportedGitHubEvent("No pull request state change to reconcile.")
+            pull = payload.get("pull_request") or {}
+            return self._normalize_check_payload(
+                payload=payload, default_name="pull_request", check_payload={
+                    "head_sha": (pull.get("head") or {}).get("sha"), "status": "pending", "pull_requests": [pull],
+                },
+            )
         if event_type == "workflow_run":
             return self.normalize_workflow_run_event(payload)
         if event_type == "check_run":

@@ -80,6 +80,9 @@ def _relative(path: Path, root: Path) -> str:
 
 
 def scan_targets(root: Path, targets: tuple[str, ...] = DEFAULT_TARGETS) -> TruthGuardReport:
+    if targets is DEFAULT_TARGETS:
+        modules = (root / "apps/web/app").rglob("*.tsx")
+        targets = tuple(sorted(set(DEFAULT_TARGETS) | {path.relative_to(root).as_posix() for path in modules}))
     findings: list[TruthFinding] = []
     target_paths = [root / target for target in targets]
     readable_targets = [path for path in target_paths if path.exists()]

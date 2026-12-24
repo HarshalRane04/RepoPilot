@@ -123,7 +123,7 @@ def test_security_readiness_requires_matching_release_scan_fingerprint(tmp_path)
                 "source_fingerprint": fingerprint,
                 "scan_executions": [
                     {"name": name, "status": "passed", "exit_code": 0}
-                    for name in ("semgrep", "pip-audit", "npm-audit")
+                    for name in ("semgrep", "pip-audit", "npm-audit", "npm-audit:integrations/mcp")
                 ],
             }
         ),
@@ -146,3 +146,22 @@ def test_security_readiness_requires_matching_release_scan_fingerprint(tmp_path)
     assert integration(verified, "External security tools").state == "verified"
     assert integration_mode(verified, "External security tools") == "release_scan_evidence_verified"
     assert integration_mode(mismatched, "External security tools") == "release_fingerprint_mismatch"
+
+
+def test_release_scan_evidence_rejects_incomplete_or_conflicting_connector_results(tmp_path) -> None:
+    evidence_path = tmp_path / "scan.json"
+    fingerprint = "d" * 64
+    service = IntegrationReadinessService(production_ready_settings(
+        security_scanner_evidence_path=str(evidence_path), release_source_fingerprint=fingerprint,
+    ))
+    results = [
+        {"name": name, "status": "passed", "exit_code": 0}
+        for name in ("semgrep", "pip-audit", "npm-audit")
+    ]
+    evidence = {"release_scanner_proof_ready": True, "source_fingerprint": fingerprint, "scan_executions": results}
+    evidence_path.write_text(json.dumps(evidence))
+    assert service._security_scan_evidence() is None
+    results.append({"name": "npm-audit:integrations/mcp", "status": "failed", "exit_code": 1})
+    results.append({"name": "npm-audit:integrations/mcp", "status": "passed", "exit_code": 0})
+    evidence_path.write_text(json.dumps(evidence))
+    assert service._security_scan_evidence() is None

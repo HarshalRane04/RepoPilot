@@ -7,12 +7,15 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
+from fastapi.testclient import TestClient
 from repopilot_contracts import CodeContextChunk, CodeContextPack, EmbeddingResponse, ImplementationPlan, LLMCallMode, SandboxCommandRequest, TokenUsage
 from repopilot_policy_engine import PolicyEngine as PackagePolicyEngine
 
-from app.api.routes.plans import PlanDecisionRequest, PlanRevisionRequest, approve_plan, reject_plan, revise_plan
+from app.api.routes.plans import PlanDecisionRequest, PlanRevisionRequest, reject_plan, revise_plan
 from app.db.models import AgentRun, CodeChunk, Installation, Issue, Plan, Repository, RepositoryIndex
-from app.services.auth import CurrentUser
+from app.db.session import get_db
+from app.main import app
+from app.services.auth import CurrentUser, get_current_user
 from app.services.model_gateway import ModelGateway
 from app.services.planning import PlanningPromptBuilder, PlanningService, implementation_plan_from_db
 from app.services.policy import PolicyEngine
@@ -41,7 +44,7 @@ class FakeApprovalDb:
         self.added: list[object] = []
         self.commits = 0
 
-    async def get(self, model, item_id):
+    async def get(self, model, item_id, **_options):
         if model is Plan and self.plan.id == item_id:
             return self.plan
         if model is Issue and self.issue.id == item_id:
@@ -173,12 +176,12 @@ def test_indexer_embeddings_are_deterministic() -> None:
     assert sum(first) > 0
 
 
-def test_indexer_skips_secret_like_files(tmp_path: Path) -> None:
+def test_indexer_skips_secret_like_files(tmp_path: Path, dummy_pem) -> None:
     (tmp_path / "app.py").write_text("def ok():\n    return True\n", encoding="utf-8")
     (tmp_path / ".secrets").mkdir()
     (tmp_path / ".secrets" / "config.json").write_text('{"token":"secret"}', encoding="utf-8")
     (tmp_path / "secrets.py").write_text("TOKEN = 'secret'\n", encoding="utf-8")
-    (tmp_path / "private.pem").write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    (tmp_path / "private.pem").write_text(dummy_pem() + "\n", encoding="utf-8")
 
     files = RepositoryIndexer()._iter_indexable_files(tmp_path, max_files=20, max_file_bytes=10000)
 
@@ -525,7 +528,7 @@ def test_plan_loader_ignores_runtime_metadata() -> None:
     assert loaded.files_to_modify == ["apps/api/app/api/routes/repos.py"]
 
 
-def test_plan_approval_stores_stable_hash() -> None:
+def test_plan_approval_stores_stable_hash(monkeypatch) -> None:
     plan_id = uuid4()
     issue_id = uuid4()
     installation = Installation(id=uuid4(), github_installation_id="1", account_name="octo")
@@ -534,6 +537,8 @@ def test_plan_approval_stores_stable_hash() -> None:
     plan = Plan(
         id=plan_id,
         issue_id=issue_id,
+        approval_status="waiting",
+        version=1,
         plan_json={
             "plan_id": str(plan_id),
             "issue_id": str(issue_id),
@@ -544,15 +549,12 @@ def test_plan_approval_stores_stable_hash() -> None:
     )
     db = FakeApprovalDb(plan=plan, issue=issue, repository=repository)
 
-    response = asyncio.run(
-        approve_plan(
-            plan_id=plan_id,
-            _rate_limit=None,
-            db=db,
-            current_user=CurrentUser(username="harshal", role="owner"),
-        )
-    )
-
+    owner = CurrentUser(username="approval-owner", role="owner")
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: owner)
+    result = TestClient(app).post(f"/plans/{plan_id}/approve")
+    assert result.status_code == 202
+    response = result.json()
     assert response["status"] == "approved"
     assert response["approved_plan_hash"] == plan.plan_json["approved_plan_hash"]
     assert plan.plan_json["plan_hash"] == plan.plan_json["approved_plan_hash"]
@@ -565,7 +567,8 @@ def test_plan_reject_records_reason() -> None:
     installation = Installation(id=uuid4(), github_installation_id="1", account_name="octo")
     repository = Repository(id=uuid4(), installation_id=installation.id, owner="octo", name="demo")
     issue = Issue(id=issue_id, repository_id=repository.id, number=1, title="Fix routing")
-    plan = Plan(id=plan_id, issue_id=issue_id, plan_json={"plan_id": str(plan_id), "issue_id": str(issue_id), "rollback_plan": "Close the PR."})
+    plan = Plan(id=plan_id, issue_id=issue_id, version=1, approval_status="waiting",
+                plan_json={"plan_id": str(plan_id), "issue_id": str(issue_id), "rollback_plan": "Close the PR."})
     db = FakeApprovalDb(plan=plan, issue=issue, repository=repository)
 
     response = asyncio.run(
@@ -593,6 +596,7 @@ def test_plan_revise_creates_waiting_plan_version() -> None:
         id=plan_id,
         issue_id=issue_id,
         version=2,
+        approval_status="waiting",
         plan_json={
             "plan_id": str(plan_id),
             "issue_id": str(issue_id),

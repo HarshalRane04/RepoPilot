@@ -1,26 +1,17 @@
-# RepoPilot Public Documentation
+# RepoPilot documentation
 
-This folder contains the documentation intended for the public open-source release candidate. Generated evidence, local screenshots, raw smoke-test JSON, and internal planning drafts are intentionally not checked into the public source tree.
+| Goal | Start with |
+| --- | --- |
+| Get a first checked patch | [Quickstart](QUICKSTART.md) and [guided walkthrough](DEMO_SCRIPT.md) |
+| Bring a report from Slack or Linear, or a proposal from a coding tool | [Integrations](INTEGRATIONS.md) |
+| Set up an installation and review write permissions | [GitHub App](GITHUB_APP_SETUP.md) and [credential handoff](CREDENTIAL_HANDOFF.md) |
+| Understand the design and its limitations | [Developer research](DEVELOPER_RESEARCH.md) and [Linear analysis](LINEAR_AND_CONNECTORS.md) |
+| Check live and local evidence | [Field tests on real projects](FIELD_TESTS.md) and [baseline measurements](VERIFICATION.md) |
+| Follow a task through storage and execution | [Architecture](ARCHITECTURE.md) and [security](SECURITY.md) |
+| Run and recover an instance | [Deployment](DEPLOYMENT_GUIDE.md) and [runbook](RUNBOOK.md) |
+| Contribute or evaluate a model | [Contributing](../CONTRIBUTING.md), [evaluations](EVALS.md) and [model testing](MODEL_TESTING.md) |
+| Assess a release | [Release checklist](RELEASE_CHECKLIST.md), [notes](RELEASE_NOTES.md) and [roadmap](ROADMAP.md) |
 
-## Start Here
+The [original platform decision](ADRs/0001-local-platform-stack.md) explains why RepoPilot uses a local Docker stack. For current behavior, start with the guides above.
 
-- [Quickstart](QUICKSTART.md): local self-hosted startup path.
-- [Architecture](ARCHITECTURE.md): system boundaries and safety model.
-- [Deployment Guide](DEPLOYMENT_GUIDE.md): Compose, GHCR, secrets, storage, observability, rollback, and production gates.
-- [GitHub App Setup](GITHUB_APP_SETUP.md): GitHub App permissions, webhook setup, and credential flow.
-- [Credential Handoff](CREDENTIAL_HANDOFF.md): exact secrets and live proof steps needed before write-mode testing.
-- [Runbook](RUNBOOK.md): operational checks and troubleshooting.
-- [Security](SECURITY.md): reporting, executed scanner evidence, and safety guarantees.
-- [Evaluations](EVALS.md) and [Model Testing](MODEL_TESTING.md): local and provider-backed quality gates.
-- [Roadmap](ROADMAP.md): current release-candidate gaps before `v1.0.0`.
-- [Release Checklist](RELEASE_CHECKLIST.md) and [Release Notes](RELEASE_NOTES.md): public release criteria and RC notes.
-- [Codebase and Agentic Engineering Audit (2026-07-11)](CODEBASE_AGENTIC_ENGINEERING_AUDIT_2026-07-11.md): issue-by-issue findings, implemented remediation, verification evidence, tool strategy, and remaining limits.
-
-## Generated Evidence
-
-The following directories are placeholders for local and CI-generated evidence:
-
-- `Docs/eval-reports/`
-- `Docs/release-artifacts/`
-
-Commands such as `make eval-report`, `make release-hygiene`, `make deployment-validate`, `make credential-smoke`, and the GitHub release workflow write reports into those locations or upload them as workflow artifacts. Generated evidence should be reviewed, archived externally when needed, and kept out of normal source commits unless a maintainer deliberately promotes a small proof artifact.
+Generated reports belong in the ignored `Docs/eval-reports/` and `Docs/release-artifacts/` directories. Review them for source code, private URLs and identifying information before sharing.

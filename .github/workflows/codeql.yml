@@ -28,7 +28,7 @@ jobs:
           - python
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
@@ -40,6 +40,14 @@ jobs:
         uses: github/codeql-action/autobuild@v4
 
       - name: Analyze
+        id: analyze
         uses: github/codeql-action/analyze@v4
         with:
           category: "/language:${{ matrix.language }}"
+
+      - name: Verify local CodeQL output and record counts
+        env:
+          SARIF_DIRECTORY: ${{ steps.analyze.outputs.sarif-output }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/check_codeql_output.py "$SARIF_DIRECTORY" | tee -a "$GITHUB_STEP_SUMMARY"

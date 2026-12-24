@@ -196,7 +196,7 @@ class ArtifactStore:
                 storage_keys=[],
             )
 
-        for dirpath_str, dirnames, filenames in os.walk(resolved_root):
+        for dirpath_str, _dirnames, filenames in os.walk(resolved_root):
             dirpath = Path(dirpath_str).resolve()
             if not str(dirpath).startswith(str(resolved_root) + os.sep) and dirpath != resolved_root:
                 continue

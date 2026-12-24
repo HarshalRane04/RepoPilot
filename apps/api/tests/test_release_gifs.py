@@ -8,7 +8,7 @@ from scripts.release_gifs import FLOWS, ReleaseGifBuilder, render_markdown, writ
 
 
 def write_flow_inputs(root: Path) -> None:
-    artifact_dir = root / "Docs/release-artifacts"
+    artifact_dir = root / "Docs/assets/walkthrough"
     artifact_dir.mkdir(parents=True)
     for flow in FLOWS:
         for input_name in flow.inputs:
@@ -32,7 +32,7 @@ def test_release_gif_builder_reports_missing_inputs(tmp_path: Path) -> None:
 
     missing = builder.missing_inputs()
 
-    assert "Docs/release-artifacts/operator-console-plan-review-2026-06-01.png" in missing
+    assert "Docs/assets/walkthrough/plan.png" in missing
     with pytest.raises(FileNotFoundError):
         builder.build(dry_run=True)
 
@@ -44,9 +44,11 @@ def test_release_gif_builder_plans_expected_artifacts(tmp_path: Path) -> None:
     artifacts = builder.build(dry_run=True)
     markdown = render_markdown(artifacts=artifacts, root=tmp_path, stamp="2026-06-03", dry_run=True)
 
-    assert {artifact.flow.name for artifact in artifacts} == {"operator-console-plan-to-pr-flow", "operator-console-governance-flow"}
-    assert "operator-console-plan-to-pr-flow-2026-06-03.gif" in markdown
-    assert "local operator-console visual-flow evidence only" in markdown
+    assert {artifact.flow.name for artifact in artifacts} == {"pagination-walkthrough"}
+    assert "Docs/release-artifacts/pagination-walkthrough-2026-06-03.gif" in markdown
+    assert [p.name for p in artifacts[0].input_paths] == ["plan.png", "checks.png", "finished.png"]
+    assert all(p.parent == tmp_path / "Docs/assets/walkthrough" for p in artifacts[0].input_paths)
+    assert "illustration from the local walkthrough" in markdown
 
 
 def test_release_gif_builder_writes_manifest_outputs(tmp_path: Path) -> None:
@@ -62,5 +64,5 @@ def test_release_gif_builder_writes_manifest_outputs(tmp_path: Path) -> None:
         md_out=tmp_path / "Docs/release-artifacts/release-gifs.md",
     )
 
-    assert "operator-console-governance-flow-2026-06-03.gif" in tmp_path.joinpath("Docs/release-artifacts/release-gifs.json").read_text(encoding="utf-8")
-    assert "Release GIF Evidence" in tmp_path.joinpath("Docs/release-artifacts/release-gifs.md").read_text(encoding="utf-8")
+    assert "pagination-walkthrough-2026-06-03.gif" in tmp_path.joinpath("Docs/release-artifacts/release-gifs.json").read_text(encoding="utf-8")
+    assert "Walkthrough GIF" in tmp_path.joinpath("Docs/release-artifacts/release-gifs.md").read_text(encoding="utf-8")

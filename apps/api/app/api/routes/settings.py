@@ -6,7 +6,9 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from repopilot_contracts import RuntimeReadiness
+from repopilot_llm_client import provider_catalog
 
+from app.core.config import Settings
 from app.services.auth import CurrentUser, get_current_user
 from app.services.github_app import GitHubAppTokenProvider, GitHubIntegrationError
 from app.services.integration_readiness import IntegrationReadinessService
@@ -16,6 +18,7 @@ from app.services.model_catalog import (
     provider_by_id,
     provider_catalog_runtime,
 )
+from app.services.model_gateway import ModelGateway, ModelProviderError
 from app.services.model_provider_verification import verify_model_provider
 from app.services.policy import PolicyConfig
 from app.services.runtime_secrets import (
@@ -34,6 +37,7 @@ from app.services.url_safety import github_web_base_url as safe_github_web_base_
 from app.services.url_safety import provider_base_url as safe_provider_base_url
 
 router = APIRouter()
+MODEL_CHECKS = {"MODEL_PROVIDER_VERIFIED_AT", "MODEL_PROVIDER_VERIFIED_MODEL", "MODEL_COMPLETION_TESTED_AT"}
 
 
 class GitHubOAuthConfigRequest(BaseModel):
@@ -142,6 +146,12 @@ class GitHubAppConfigRequest(BaseModel):
             return cleaned.replace("\\n", "\n") if cleaned else None
         return value
 
+
+class StoredModelKey(BaseModel, extra="forbid"):
+    provider: str = Field(min_length=1, max_length=64)
+    revision: str = Field(min_length=1, max_length=64)
+
+
 class ModelProviderConfigRequest(BaseModel):
     provider: str = Field(min_length=1, max_length=64)
     model: str = Field(min_length=1, max_length=256)
@@ -203,7 +213,7 @@ class ModelProviderConfigRequest(BaseModel):
         if value is None or value == "":
             return None
         normalized = value.lower()
-        if normalized not in {"none", "off", "auto", "adaptive", "minimal", "low", "medium", "high", "max"}:
+        if normalized not in {"none", "off", "auto", "adaptive", "minimal", "low", "medium", "high", "xhigh", "max"}:
             raise ValueError("unsupported reasoning level")
         return normalized
 
@@ -308,6 +318,30 @@ async def verify_github_app_config(
     }
 
 
+@router.get("/models/options")
+async def model_options(current_user: CurrentUser = Depends(get_current_user)) -> dict[str, object]:
+    """Open settings without discovering models over the network or accessing repository content."""
+    _require_owner(current_user)
+    config = effective_settings()
+    key_providers = configured_model_api_key_providers()
+    verified = config.model_provider_verified_model == f"{config.model_provider}:{config.model_name}"
+    return {
+        **provider_catalog(),
+        "config": {
+            "provider": config.model_provider, "model": config.model_name,
+            "base_url": config.model_base_url, "reasoning_level": config.model_reasoning_level,
+            "configured_api_key_providers": list(key_providers),
+            "verified_at": config.model_provider_verified_at if verified else None,
+            "tested_at": config.model_completion_tested_at if verified else None,
+            "api_key_configured": _configured_value(config.model_api_key),
+        },
+        "saved_key": runtime_secret_store().saved_model_key(),
+        "can_use_local": config.environment == "local" and not config.embedding_source_transfer_enabled,
+        "fallback_enabled": config.allow_model_fallback,
+        "embedding_source_transfer_enabled": config.embedding_source_transfer_enabled,
+    }
+
+
 @router.get("/models/catalog")
 async def model_provider_catalog(current_user: CurrentUser = Depends(get_current_user)) -> dict[str, object]:
     _require_owner(current_user)
@@ -379,13 +413,92 @@ async def save_model_provider_config(
     elif configured_key_providers:
         # Pin legacy unscoped keys to the provider that owned them before changing MODEL_PROVIDER.
         values["MODEL_API_KEY_PROVIDER"] = configured_key_providers[0]
-    store = runtime_secret_store()
-    store.delete_values({"MODEL_PROVIDER_VERIFIED_AT", "MODEL_PROVIDER_VERIFIED_MODEL"})
-    store.save_values(values)
+    runtime_secret_store().save_values(values, clear=MODEL_CHECKS | {"MODEL_REASONING_LEVEL"})
     # codeql[py/stack-trace-exposure]
     # lgtm[py/stack-trace-exposure]
     # _safe_model_provider_status converts provider/runtime failures into sanitized status fields.
     return await _safe_model_provider_status()
+
+
+@router.post("/models/local")
+async def use_local_planner(
+    current_user: CurrentUser = Depends(get_current_user),
+    x_repopilot_intent: str | None = Header(default=None),
+) -> dict:
+    _require_owner(current_user)
+    if x_repopilot_intent != "use-local-planner":
+        raise HTTPException(status_code=400, detail="Confirm the switch to local planning.")
+    config = effective_settings()
+    if config.environment != "local" or config.embedding_source_transfer_enabled:
+        raise HTTPException(status_code=409, detail="Use a local installation with external embeddings disabled.")
+    values = {"MODEL_PROVIDER": "mock", "MODEL_NAME": "mock-planner"}
+    if config.model_api_key_provider:
+        values["MODEL_API_KEY_PROVIDER"] = config.model_api_key_provider
+    runtime_secret_store().save_values(values, clear=MODEL_CHECKS | {"MODEL_BASE_URL", "MODEL_REASONING_LEVEL"})
+    return {"provider": "mock"}
+
+
+@router.post("/models/forget")
+async def forget_model_key(
+    request: StoredModelKey,
+    current_user: CurrentUser = Depends(get_current_user),
+    x_repopilot_intent: str | None = Header(default=None),
+) -> dict[str, str]:
+    _require_owner(current_user)
+    if x_repopilot_intent != "forget-model-key":
+        raise HTTPException(status_code=400, detail="Confirm removal of the stored provider key.")
+    config = effective_settings()
+    if config.environment != "local" or config.embedding_source_transfer_enabled:
+        raise HTTPException(status_code=409, detail="Use a local installation with external embeddings disabled.")
+    if not runtime_secret_store().forget_model_key(request.provider, request.revision):
+        raise HTTPException(status_code=409, detail="Saved credentials changed. Refresh settings before removing a key.")
+    return {"provider": "mock"}
+
+
+def _same_model(config: Settings) -> bool:
+    latest = effective_settings()
+    return all(getattr(config, field) == getattr(latest, field) for field in (
+        "model_provider", "model_name", "model_base_url", "model_api_key", "model_reasoning_level",
+    ))
+
+
+class ModelTestRequest(BaseModel):
+    provider: str = Field(min_length=1, max_length=64)
+    model: str = Field(min_length=1, max_length=256)
+
+
+@router.post("/models/test")
+async def test_model_completion(
+    request: ModelTestRequest,
+    _rate_limit: None = Depends(rate_limit("model-verify", limit_attr="rate_limit_expensive_per_minute")),
+    current_user: CurrentUser = Depends(get_current_user),
+    x_repopilot_intent: str | None = Header(default=None),
+) -> dict:
+    _require_owner(current_user)
+    if x_repopilot_intent != "test-model-completion":
+        raise HTTPException(status_code=400, detail="An explicit test-prompt request is required.")
+    config = effective_settings()
+    if config.model_provider != request.provider or config.model_name != request.model:
+        raise HTTPException(status_code=409, detail="Model settings changed. Refresh before testing.")
+    try:
+        result = await ModelGateway().test_completion(config)
+    except (ModelProviderError, ValueError) as exc:
+        if _same_model(config):
+            runtime_secret_store().delete_values(MODEL_CHECKS)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if not _same_model(config):
+        raise HTTPException(status_code=409, detail="Settings changed during the test. Test the new configuration.")
+    checked = datetime.now(UTC).isoformat()
+    runtime_secret_store().save_values({
+        "MODEL_PROVIDER_VERIFIED_AT": checked,
+        "MODEL_PROVIDER_VERIFIED_MODEL": f"{config.model_provider}:{config.model_name}",
+        "MODEL_COMPLETION_TESTED_AT": checked,
+    })
+    return {
+        "ok": True, "provider": config.model_provider, "model": config.model_name,
+        "latency_ms": result.latency_ms, "checked_at": checked,
+        "detail": "The active model returned the expected JSON. No repository data was sent.",
+    }
 
 
 @router.post("/models/verify")
@@ -417,6 +530,8 @@ async def verify_model_provider_config(
         base_url=base_url,
         timeout_seconds=effective.model_request_timeout_seconds,
     )
+    if not _same_model(effective):
+        raise HTTPException(status_code=409, detail="Model settings changed during verification. Check again.")
     if result.ok:
         runtime_secret_store().save_values(
             {
@@ -425,7 +540,7 @@ async def verify_model_provider_config(
             }
         )
     else:
-        runtime_secret_store().delete_values({"MODEL_PROVIDER_VERIFIED_AT", "MODEL_PROVIDER_VERIFIED_MODEL"})
+        runtime_secret_store().delete_values(MODEL_CHECKS)
     return result.as_dict()
 
 
@@ -440,6 +555,8 @@ async def runtime_policy() -> dict[str, object]:
         "allowed_commands": list(config.allowed_commands),
         "blocked_command_fragments": list(config.blocked_command_fragments),
         "max_cost_per_run": effective.max_cost_per_run,
+        "max_tokens_per_run": effective.max_tokens_per_run,
+        "max_llm_calls_per_run": effective.max_llm_calls_per_run,
         "cost_currency": "USD",
     }
 

@@ -1,0 +1,35 @@
+.source-code { height: clamp(260px, 39dvh, 620px); }
+.source-code .cm-editor { height: 100%; color: var(--ink); }
+.source-code .cm-editor.cm-focused { outline: 1px solid var(--focus); outline-offset: -1px; }
+.source-code .cm-scroller { font: 13px/1.68 var(--mono); font-variant-ligatures: none; overscroll-behavior: contain; }
+.source-code .cm-content { padding-block: 14px; caret-color: var(--ink); }
+.source-code .cm-line { padding-inline: 12px; }
+.source-code .cm-gutters { padding-inline: 4px; background: var(--well); color: var(--faint); border-color: var(--line); }
+.source-code .cm-lineNumbers .cm-gutterElement { font-size: 12px; min-width: 3ch; }
+.source-code :is(.cm-activeLine, .cm-activeLineGutter) { background-color: color-mix(in srgb, var(--ink) 5%, transparent); }
+.source-code .cm-activeLineGutter { color: var(--secondary); }
+.source-code .cm-matchingBracket { outline: 1px solid var(--quiet); color: var(--ink); }
+.source-code .cm-panels { background: var(--raised); color: var(--secondary); font: 12px/1.5 var(--sans); border-color: var(--line); }
+.source-code .cm-panel { padding: 6px; }
+.source-code .cm-panel :is(.cm-textfield, .cm-button) { font: inherit; padding: 3px 8px; border: 1px solid var(--line);
+  border-radius: 5px; background: var(--well); color: var(--ink); height: 28px; }
+.source-code .cm-panel button:hover { background: var(--hover); }
+.source-code .cm-searchMatch { background: color-mix(in srgb, var(--warning) 26%, transparent); }
+.source-code .cm-searchMatch-selected { background: color-mix(in srgb, var(--warning) 51%, transparent); }
+.editor-state { padding: 5px 9px; gap: 5px; }
+.editor-state > small { margin-left: auto; padding-right: 4px; }
+.editor-controls, .check-locations { display: flex; align-items: center; gap: 5px; }
+.editor-controls button, .check-locations button { font: 11.5px var(--mono); display: inline-flex; align-items: center;
+  color: var(--secondary); padding: 3px 6px; min-height: 26px; border-radius: 5px; }
+.editor-controls button:hover, .check-locations button:hover { color: var(--ink); background: var(--hover); }
+.check-locations { flex-wrap: wrap; margin: 0 0 13px; color: var(--quiet); font-size: 12px; }
+.check-locations span { margin-right: 5px; }
+.check-locations button { border: 1px solid var(--line); background: var(--panel); }
+.check-locations code { overflow-wrap: anywhere; }
+@media (max-width: 650px) {
+  .repair .source-code { height: clamp(230px, 33dvh, 365px); }
+  .editor-controls small { display: none; }
+  .source-code .cm-scroller { font-size: 12px; }
+  .source-code .cm-line { padding-inline: 8px; }
+  .source-code .cm-gutters { padding-inline: 1px; }
+}
