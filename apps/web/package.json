@@ -22,7 +22,7 @@
     "@lezer/highlight": "1.2.5",
     "@pierre/diffs": "1.7.3",
     "geist": "1.10.0",
-    "lucide-react": "^0.577.0",
+    "lucide-react": "^1.94.0",
     "next": "^16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
