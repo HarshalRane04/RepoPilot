@@ -11,9 +11,8 @@ RUN apt-get update \
 COPY apps/api/requirements.txt /opt/repopilot/api-requirements.txt
 COPY apps/api/tests/requirements.txt /opt/repopilot/test-requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
-    sed '/^-e[[:space:]]/d' /opt/repopilot/api-requirements.txt > /tmp/api-requirements.txt \
-    && pip install -r /tmp/api-requirements.txt -r /opt/repopilot/test-requirements.txt "ruff==0.17.8" "mypy>=2,<3" "setuptools>=69" wheel \
-    && rm /tmp/api-requirements.txt
+    pip install -r /opt/repopilot/api-requirements.txt -r /opt/repopilot/test-requirements.txt \
+        "ruff==0.17.8" "mypy>=2,<3" "setuptools>=69" wheel
 
 # A policy change should not reinstall the entire Python toolchain.
 COPY packages/shared_contracts /opt/repopilot/packages/shared_contracts
