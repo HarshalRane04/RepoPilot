@@ -14,8 +14,7 @@ RUN apt-get update \
 COPY apps/api/requirements.txt ./apps/api/requirements.txt
 # Local packages are loaded from PYTHONPATH, also when bind-mounted for development.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    sed '/^-e[[:space:]]/d' apps/api/requirements.txt > /tmp/api-requirements.txt \
-    && pip install -r /tmp/api-requirements.txt && pip check && rm /tmp/api-requirements.txt
+    pip install -r apps/api/requirements.txt && pip check
 COPY packages/shared_contracts ./packages/shared_contracts
 COPY packages/evals ./packages/evals
 COPY packages/policy_engine ./packages/policy_engine
