@@ -1,2 +1,4 @@
+# This editable path is relative to the repository root.
+-e ./packages/shared_contracts
 -r apps/api/requirements.txt
 -r apps/api/tests/requirements.txt

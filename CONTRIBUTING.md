@@ -14,6 +14,8 @@ Thanks for helping improve RepoPilot AI. This project is intentionally safety-fi
 
 Use Docker with Compose v2, Python 3.12, Git and Make. Node.js 22.18+ and npm are needed for the optional MCP tests. [Local setup](Docs/QUICKSTART.md) explains alternate ports, storage and authentication.
 
+For Python development outside Docker, activate a Python 3.12 virtual environment and run `python -m pip install -r requirements.txt` from the repository root. This installs the shared contracts in editable mode along with API and test dependencies. Keep `apps/api/requirements.txt` usable from its own directory so Docker and Dependabot can resolve the same runtime packages.
+
 ```sh
 make dev
 make api-lint api-test
