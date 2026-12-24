@@ -64,7 +64,7 @@ jobs:
             args+=(--allow-blocked)
           fi
           PYTHONDONTWRITEBYTECODE=1 python scripts/credential_smoke.py "${args[@]}"
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Install scanner evidence tools
