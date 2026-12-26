@@ -3,6 +3,7 @@
 | Goal | Start with |
 | --- | --- |
 | Get a first checked patch | [Quickstart](QUICKSTART.md) and [guided walkthrough](DEMO_SCRIPT.md) |
+| Compare two Codex fixes on the same task | [Watch the demo (2:16)](https://harshalrane.me/#repopilot) and [replay the checks](examples/deploy-gate/) |
 | Bring a report from Slack or Linear, or a proposal from a coding tool | [Integrations](INTEGRATIONS.md) |
 | Set up an installation and review write permissions | [GitHub App](GITHUB_APP_SETUP.md) and [credential handoff](CREDENTIAL_HANDOFF.md) |
 | Understand the design and its limitations | [Developer research](DEVELOPER_RESEARCH.md) and [Linear analysis](LINEAR_AND_CONNECTORS.md) |

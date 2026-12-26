@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/ci.yml) [![CodeQL](https://github.com/HarshalRane04/RepoPilot/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/HarshalRane04/RepoPilot/actions/workflows/codeql.yml) [![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Did the patch fix the bug, or did the tests just change?** RepoPilot is a self-hosted code review workspace. Bring an edit from Git or a coding agent, run the same check on separate copies of the code, and inspect the diff before you apply it. You can also review a GitHub pull request without checking out its branch.
+RepoPilot is a self-hosted workspace for reviewing code from Git and coding agents. Run the same tests on the original code and each proposed fix, compare the diffs side by side, and download the patch you trust. You can also inspect a GitHub pull request without checking out its branch.
 
-[Run locally](#run-locally) · [Check your own edit](#check-your-own-edit) · [Connect an agent](#connect-an-agent) · [Review a GitHub PR](#review-a-github-pr) · [Docs](Docs/README.md)
+[**Watch the demo (2:16)**](https://harshalrane.me/#repopilot) · [Run locally](#run-locally) · [Check your own edit](#check-your-own-edit) · [Connect an agent](#connect-an-agent) · [Review a GitHub PR](#review-a-github-pr) · [Docs](Docs/README.md)
 
-![RepoPilot runs pytest three ways. The old suite passes, the new test fails on the old code, and all tests pass on the fix.](Docs/assets/readme/original-vs-patch.png)
+[![Watch the RepoPilot demo. Two Codex fixes pass all 30 tests. Which one would you ship?](Docs/assets/readme/codex-comparison.jpg)](https://harshalrane.me/#repopilot)
 
-**An order of exactly $50 should ship free.** The original tests covered $49 and $51. Both passed. Adding a $50 test exposed a $5 charge. Changing `>` to `>=` made all three pass. [Reproduce this example locally](Docs/DEMO_SCRIPT.md#reproduce-the-shipping-fee-example).
+**A failed retry should block a release.** Two Codex fixes pass the same 30 tests. Then the CI provider corrects a result from pass to fail. With that case added as test 31, one fix still says `ship`. The other says `hold`. [Inspect both patches and replay the five runs](Docs/examples/deploy-gate/) with Python, pytest and Git.
 
 ## Run locally
 

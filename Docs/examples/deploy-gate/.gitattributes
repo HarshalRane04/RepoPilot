@@ -1,0 +1,3 @@
+# Preserve the recorded bytes on checkout. A blank context line in a patch is one space.
+original/*.py text eol=lf
+*.patch text eol=lf whitespace=-blank-at-eol

@@ -1,0 +1,16 @@
+diff --git a/gate.py b/gate.py
+--- a/gate.py
++++ b/gate.py
+@@ -16,7 +16,11 @@
+     """Only the newest attempt of each required job on head counts."""
+     latest = {}
+     for event in events:
+-        latest[event.job] = event
++        if event.sha != head:
++            continue
++        current = latest.get(event.job)
++        if current is None or event.attempt > current.attempt:
++            latest[event.job] = event
+ 
+     if any(job not in latest for job in REQUIRED):
+         return "wait"
