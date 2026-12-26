@@ -1,0 +1,12 @@
+diff --git a/gate.py b/gate.py
+--- a/gate.py
++++ b/gate.py
+@@ -15,7 +15,7 @@
+ def decide(head, events):
+     """Only the newest attempt of each required job on head counts."""
+     latest = {}
+-    for event in events:
++    for event in sorted((event for event in events if event.sha == head), key=lambda event: event.attempt):
+         latest[event.job] = event
+ 
+     if any(job not in latest for job in REQUIRED):

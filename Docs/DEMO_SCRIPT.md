@@ -32,9 +32,15 @@ Read the diff and the scan result. Add a private note, mark the file **Viewed fi
 
 The [verification log](VERIFICATION.md) explains the synthetic fixtures and what remains unverified.
 
+## Compare two Codex attempts
+
+[Watch the 2:16 demo](https://harshalrane.me/#repopilot) or [replay the five checks locally](examples/deploy-gate/). Both patches pass the first 30 tests. One more test reveals what each patch does when a CI provider corrects a result for the same attempt.
+
+As the local workspace owner, open **Changes → Compare attempts** on a task with two recorded patches from the same snapshot. Choose an earlier version and follow each **Checks** link. On wide screens, use **Split** to see the code side by side.
+
 ## Reproduce the shipping fee example
 
-This is the example in the [README](../README.md). The existing tests check a $49 order and a $51 order. Add the missing boundary case and see whether it actually catches the bug.
+The existing tests check a $49 order and a $51 order. Add the missing boundary case and see whether it actually catches the bug.
 
 Start RepoPilot on its default ports. Run these commands from its root in a POSIX shell. They create a separate temporary Git repository with a local example identity. Nothing is pushed.
 
@@ -95,5 +101,7 @@ Follow the printed link, inspect the two changes and choose **Approve & run**. O
 | Original | 2 passed | Existing coverage missed the exact threshold. |
 | Original + changed tests | 1 failed, 2 passed | Open **Inspect regression output**. `test_threshold_order` should report a $5 fee instead of $0. |
 | Patch | 3 passed | The correction fixes that case and preserves both neighboring examples. |
+
+![RepoPilot runs pytest on the original code, the original with the new boundary test, and the corrected patch.](assets/readme/original-vs-patch.png)
 
 The results cover only these three inputs. Review the code before using it. The helper never stages or commits your proposed edits.

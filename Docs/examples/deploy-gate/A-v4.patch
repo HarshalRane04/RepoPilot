@@ -1,0 +1,29 @@
+diff --git a/gate.py b/gate.py
+--- a/gate.py
++++ b/gate.py
+@@ -16,7 +16,11 @@
+     """Only the newest attempt of each required job on head counts."""
+     latest = {}
+     for event in events:
+-        latest[event.job] = event
++        if event.sha != head:
++            continue
++        current = latest.get(event.job)
++        if current is None or event.attempt > current.attempt:
++            latest[event.job] = event
+ 
+     if any(job not in latest for job in REQUIRED):
+         return "wait"
+diff --git a/test_gate.py b/test_gate.py
+--- a/test_gate.py
++++ b/test_gate.py
+@@ -45,3 +45,9 @@
+ def test_failed_retry_blocks_deploy(order):
+     events = [EVENTS[key] for key in order]
+     assert decide(HEAD, events) == "hold"
++
++
++def test_correction_on_same_attempt():
++    green = Result(HEAD, "tests", 2, True)
++    red = Result(HEAD, "tests", 2, False)
++    assert decide(HEAD, [BUILD, green, red]) == "hold"

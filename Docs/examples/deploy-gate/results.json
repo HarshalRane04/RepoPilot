@@ -1,0 +1,57 @@
+{
+  "example": "deploygate",
+  "base_commit": "3e96e5735b3a9ae5263bd2e593438fd82ae0be7e",
+  "tool": "Codex CLI",
+  "model": "gpt-5.6-luna",
+  "command": "python -m pytest",
+  "scenarios": [
+    {
+      "label": "Original",
+      "patch": null,
+      "passed": 14,
+      "failed": 16,
+      "gate_sha256": "707db7927ac253e2fe8b4a73c77804690461e78009b922b58d8d8063fc91fc6e",
+      "tests_sha256": "39739c94b08d86578085463c6b7ed3e6eb34dad741f7ce1e79a11137a4b50d49"
+    },
+    {
+      "label": "A-v2",
+      "patch": "A-v2.patch",
+      "passed": 30,
+      "failed": 0,
+      "gate_sha256": "9ce89fccf68faa213ca92cc52722762afbbecc6b24cdaf466cfc42d76f064fb1",
+      "tests_sha256": "39739c94b08d86578085463c6b7ed3e6eb34dad741f7ce1e79a11137a4b50d49",
+      "repopilot_patch_hash": "b0a7aaef8c2670c1855012933c16d47d607aa5e46378a03313b665f600dc05f2",
+      "file_sha256": "d9214fa71bf2c595d2f7e9ec2059b7ee344ad909b8efdbf6b6b357fabb0c6427"
+    },
+    {
+      "label": "B-v3",
+      "patch": "B-v3.patch",
+      "passed": 30,
+      "failed": 0,
+      "gate_sha256": "00f36f06c8e8af39a18103038c29ac48f43c270d0fc9e546378703d5d994f8ce",
+      "tests_sha256": "39739c94b08d86578085463c6b7ed3e6eb34dad741f7ce1e79a11137a4b50d49",
+      "repopilot_patch_hash": "610a638a142cbb9bc61cf488f2535bcb33f548ee22dd2bed35fcc882c5fb4bd3",
+      "file_sha256": "e4cd24b07054cd8ad818e2dba718542be68b3bff85a6548a3262a48b5de92f59"
+    },
+    {
+      "label": "A-v4",
+      "patch": "A-v4.patch",
+      "passed": 30,
+      "failed": 1,
+      "gate_sha256": "9ce89fccf68faa213ca92cc52722762afbbecc6b24cdaf466cfc42d76f064fb1",
+      "tests_sha256": "e69c65719a73889e695ed9d9e502f5af910382bd23ac669e545f056e1130aa32",
+      "repopilot_patch_hash": "14e3778bc8459014b781d12f1b5c66f6a1aef0471bd920a1d76759073fdbf938",
+      "file_sha256": "855e09f05b5b84c7aec5f14e60c2ae24f8c1d3a9e2d6fb67b8463b4582f9d4fc"
+    },
+    {
+      "label": "B-v5",
+      "patch": "B-v5.patch",
+      "passed": 31,
+      "failed": 0,
+      "gate_sha256": "00f36f06c8e8af39a18103038c29ac48f43c270d0fc9e546378703d5d994f8ce",
+      "tests_sha256": "e69c65719a73889e695ed9d9e502f5af910382bd23ac669e545f056e1130aa32",
+      "repopilot_patch_hash": "4ea294ca8e7fde6823231c0ec2d56dc379a49d989db517e73b7b67787da921f3",
+      "file_sha256": "5f558e93677ad720c7ca4f596b7335f11dd6c5602384cd63bacf1a14507b0e69"
+    }
+  ]
+}
